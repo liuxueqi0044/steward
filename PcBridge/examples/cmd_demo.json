@@ -1,0 +1,9 @@
+{
+  "cmd_id": "cmd_demo",
+  "target_app": "com.example.im",
+  "conversation": "联调会话",
+  "strategy": "REMOTE_INPUT_OR_UI",
+  "reply_text": "这是测试草稿。",
+  "attachments": [],
+  "auto_execute": false
+}

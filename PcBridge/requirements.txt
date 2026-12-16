@@ -1,0 +1,8 @@
+fastapi==0.168.1
+pydantic==2.14.4
+uvicorn==0.57.0
+httpx==0.29.0
+watchdog==6.0.0
+openpyxl==3.1.5
+defusedxml==0.7.1
+pypdf==7.4.0

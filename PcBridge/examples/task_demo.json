@@ -1,0 +1,18 @@
+{
+  "task_id": "task_demo",
+  "source": "com.example.im",
+  "conversation": "联调会话",
+  "reason": "NEEDS_PC_FILE",
+  "merged_messages": ["新版报价已经发给你了。", "旧版放在电脑里，能核对下吗？"],
+  "attachments": [],
+  "history": [
+    {"role": "user", "text": "请帮忙找出两份报价的差异。", "timestamp": 1797362010000},
+    {"role": "assistant", "text": "我需要旧版和新版两份报价。", "timestamp": 1797362015000}
+  ],
+  "trace": ["收到 2 条消息", "查询本机授权目录，未找到旧版报价", "转到电脑收件箱"],
+  "error": "旧版报价仅保存在电脑。",
+  "command_attachments": [],
+  "context": {"kind": "NOTIFICATION", "state": "PARKED", "demo": true},
+  "suggested_action": "找到旧版报价，与新版对比后把差异表和回复指令放入 outbox。",
+  "created_at": 1797362042
+}

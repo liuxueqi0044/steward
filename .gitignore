@@ -1,0 +1,35 @@
+# Android / Gradle build outputs & local config
+StewardApp/.gradle/
+StewardApp/build/
+StewardApp/app/build/
+StewardApp/local.properties
+.idea/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Python / PcBridge runtime, virtualenvs & live personal mailbox
+PcBridge/.venv/
+PcBridge/mailbox/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Local secrets & OS noise
+.env
+.env.*
+*.pair
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

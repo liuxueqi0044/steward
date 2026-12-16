@@ -1,0 +1,16 @@
+{
+  "skill_id": "compare_excel",
+  "enabled": false,
+  "trigger": {
+    "type": "FILE",
+    "keywords": ["quotes-new.xlsx"]
+  },
+  "steps": [
+    {"action": "upload_to_pc", "dest": "inbox/files/"},
+    {
+      "action": "pc_rpc",
+      "endpoint": "/tools/compare_excel",
+      "attachments": ["inbox/files/quotes-old.xlsx"]
+    }
+  ]
+}

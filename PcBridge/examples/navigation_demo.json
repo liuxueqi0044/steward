@@ -1,0 +1,19 @@
+{
+  "skill_id": "navigation_demo",
+  "enabled": false,
+  "trigger": {
+    "type": "WINDOW",
+    "package_name": "com.example.files",
+    "keywords": ["HomeActivity"]
+  },
+  "steps": [
+    {
+      "action": "navigate",
+      "display_id": 0,
+      "label": "打开下载目录",
+      "target_state": "replace_with_observed_sha256",
+      "allowed_labels": ["我的文件", "下载", "本机"]
+    }
+  ],
+  "fallback_llm": "deepseek-flash"
+}

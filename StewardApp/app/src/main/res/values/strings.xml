@@ -1,0 +1,15 @@
+<resources>
+    <string name="page_summary">#%1$d · %2$s\n%3$s</string>
+    <string name="service_summary">通知读取 %1$s　·　界面助手 %2$s</string>
+    <string name="ime_switch">Steward 中文输入 · 切换输入法</string>
+    <string name="steward_accessibility_description">仅在你启用的应用内读取当前窗口，按技能点击、输入或回复。锁屏、密码和验证界面会暂停任务。</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#066754</item>
+        <item name="android:windowBackground">#F3F5F4</item>
+        <item name="android:statusBarColor">#F3F5F4</item>
+        <item name="android:navigationBarColor">#F3F5F4</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

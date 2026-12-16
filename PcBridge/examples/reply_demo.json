@@ -1,0 +1,12 @@
+{
+  "skill_id": "reply_demo",
+  "enabled": false,
+  "trigger": {
+    "type": "NOTIFICATION",
+    "package_name": "com.example.im",
+    "keywords": ["Steward 测试消息"]
+  },
+  "steps": [
+    {"action": "reply", "text": "收到这条测试消息了。"}
+  ]
+}

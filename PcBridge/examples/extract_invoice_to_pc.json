@@ -1,0 +1,13 @@
+{
+  "skill_id": "extract_invoice_to_pc",
+  "trigger": {
+    "type": "NOTIFICATION_OR_FILE",
+    "keywords": ["发票", "电子普通发票"]
+  },
+  "steps": [
+    {"action": "upload_to_pc", "dest": "inbox/invoices/"},
+    {"action": "pc_rpc", "endpoint": "/tools/parse_invoice"}
+  ],
+  "fallback_llm": "deepseek-flash",
+  "enabled": false
+}
