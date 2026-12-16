@@ -1,4 +1,4 @@
-# Steward 电脑桥接端 V0.3.0
+# Steward 电脑桥接端 V0.4.0
 
 PcBridge 在 Windows 上运行一个 FastAPI 进程。手机把复杂工单和附件交给电脑。电脑只把工单保存到 `mailbox/inbox/`，供机主事后主动打开查阅。电脑端监听命令和技能目录，将写入的结果推送到手机。空闲时不做定时查询。程序不会启动或操作 Codex、Antigravity、Gemini 等交互式 Agent。
 
@@ -9,12 +9,26 @@ PcBridge 在 Windows 上运行一个 FastAPI 进程。手机把复杂工单和�
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --index-url https://pypi.org/simple -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider .\test_pcbridge.py
 ```
 
 只运行服务时可以将第二行中的 `requirements-dev.txt` 换成 `requirements.txt`，省去测试依赖。使用一个本机 NTFS 目录存放信箱，不要让多个服务进程共用它。
 
 ## 配对和启动
+
+### 推荐使用 Tailscale
+
+将手机和电脑接入同一受信任的 Tailscale 网络，确认两端都在线，访问规则允许手机向电脑的 8788 端口提交工单，也允许电脑向手机的 8787 端口下发指令。以下地址是示例，请换成各自的 Tailscale IPv4 地址。在手机“模型与电脑”中填写同一组电脑 IP 和手机 IP，不带协议或端口。
+
+从 **Steward 根目录** 运行以下命令。启动脚本只在指定电脑地址监听，使用配置的手机地址下发。首次运行会准备 Python 环境和依赖。若没有预设 `STEWARD_TOKEN`，脚本会提示输入与手机一致的独立配对令牌。
+
+```powershell
+.\Start-Bridge.ps1 -ComputerIP 100.75.12.8 -PhoneIP 100.88.31.20
+```
+
+用 `Ctrl+C` 停止。保留默认信箱或沿用原有 `STEWARD_HOME`，升级时无需重建 SQLite 数据库。Tailscale IPv4 范围为 `100.64.0.0/10`，即第二段为 64 到 127。请用设备实际分配的地址。没有配置 Tailscale 时，可选择下方可信局域网方式。两种连接均使用相同的配对令牌认证。
+
+### 可信局域网或手动启动
 
 以下命令从 **Steward 根目录** 运行，当前目录中应能看到 `PcBridge` 文件夹。如果刚在 `PcBridge` 目录完成验证，先执行 `Set-Location ..`。已安装依赖的 `PcBridge\.venv` 可直接使用，无需激活虚拟环境、运行 `.ps1` 或修改执行策略。
 
@@ -66,7 +80,7 @@ Invoke-RestMethod "$base/sync" -Method Post -Headers $headers
 
 ## 手机自主任务与完成汇报
 
-已配对的电脑可以在重启新版 PcBridge 后通过带配对令牌的 `GET /health` 核对 `version` 为 `0.3.0`。升级无需替换已有信箱或数据库。电脑桥接端只处理文件、推送和已注册的本机工具。
+已配对的电脑可以在重启新版 PcBridge 后通过带配对令牌的 `GET /health` 核对 `version` 为 `0.4.0`。原有 V0.3.x 命令、技能和工单可继续使用。新增可选字段不会被桥接端自动写回旧命令，重试时保留原有内容摘要。
 
 以下为阅读示例。准备执行时，替换成手机已授权应用的包名，使用全新 `cmd_id`，确认已在手机启用高自治模式，再把 `auto_execute` 改为 `true`，按 `<cmd_id>.json` 保存至 `mailbox/outbox/`。保持 `false` 会将指令交给机主处理。
 
@@ -83,6 +97,61 @@ Invoke-RestMethod "$base/sync" -Method Post -Headers $headers
 ```
 
 手机把 `reply_text` 当作机主任务。完成后，按 `context.cmd_id` 查找对应的 `mailbox/inbox/<task_id>.json` 和同名 Markdown。完成件的 `reason` 为 `REPORT`，`merged_messages` 保存任务原文，`suggested_action` 保存结果，简报标题为“任务汇报”。需要接手的工单另列挂起原因。截图本体和模型推理内容不会作为任务上下文写入信箱。文件里的外部消息与模型观察只供阅读，是否继续处理由机主决定。
+
+### 分段执行和等待
+
+| 可选字段 | 手机端行为 |
+| --- | --- |
+| `max_episodes` | 整数 1 至 5。电脑下发的自主任务默认最多 3 段，每段最多 16 步。 |
+| `allow_wait` | 布尔值，默认 `false`。设为 `true` 时，遇到需要机主核验的页面可以暂停并在手机上提示接手。 |
+| `schedule` | 只用于 `AGENT_TASK`。省略时沿用即时指令流程。 |
+| `schedule_id` | 定时规则的固定标识。可放在命令顶层或 `schedule` 内，两处同时填写时必须相同。省略时使用创建命令的 `cmd_id`。 |
+
+简报会按手机提供的 `context` 显示执行状态、当前阶段、阶段上限、累计步数、阶段摘要、定时任务 ID 和 UTC 唤醒时间。阅读含等待状态的简报时，请先核对手机最新状态。
+
+- `WAITING_REPLY` 表示任务正等待指定会话的新消息或超时事件。无需重复下发。
+- `WAITING_USER` 时，请在手机完成核验，再点通知中的“已验证·继续”。也可选“取消并转工单”。30 分钟未处理时会转为待处理工单。
+- `DAILY_BUDGET` 表示手机已达到当日 API 调用或 Token 上限。请检查当日用量和已完成步骤，避免重复提交已执行的操作。
+
+### 创建和取消定时任务
+
+下例会登记一项每天按手机本地时间 08:30 执行的只读任务。**写进信箱就会请求启用**。请先换成已授权的包名，确认时间和内容后再保存为 `outbox/morning_create.json`。
+
+```json
+{
+  "cmd_id": "morning_create",
+  "target_app": "com.example.catalog",
+  "conversation": "每日公开资料汇总",
+  "strategy": "AGENT_TASK",
+  "reply_text": "汇总今天的两条公开资料，附标题和来源。只浏览，不发布。",
+  "auto_execute": true,
+  "max_episodes": 2,
+  "allow_wait": false,
+  "schedule_id": "morning_01",
+  "schedule": { "kind": "DAILY", "daily_hhmm": "08:30", "enabled": true }
+}
+```
+
+启用时必须有非空任务内容和 `auto_execute=true`。`enabled` 省略时默认为 `true`。仅支持以下两种时间格式。
+
+- `DAILY` 使用 24 小时制的 `HH:mm`，每天最多一次，执行间隔至少 24 小时。
+- `ONCE` 使用 Unix 毫秒时间戳 `run_at_epoch_ms`，必须为 1 到 253402300799999 的整数。例如将上面的 `schedule` 替换为 `{"kind":"ONCE","run_at_epoch_ms":1893456000000}`。另建任务时请同时更换指令和规则 ID。
+
+定时任务由手机上的 WorkManager 唤醒，实际执行时间可能受系统省电和调度策略影响。每次执行生成独立的 `task_id`。电脑端按文件事件推送一次，空闲时不轮询。
+
+取消时保留原规则的 `schedule_id`，使用**新的** `cmd_id`。把下例另存为 `outbox/morning_cancel.json`。无需附上原指令、执行时间或 `auto_execute`。
+
+```json
+{
+  "cmd_id": "morning_cancel",
+  "target_app": "com.example.catalog",
+  "conversation": "每日公开资料汇总",
+  "strategy": "AGENT_TASK",
+  "schedule": { "schedule_id": "morning_01", "enabled": false }
+}
+```
+
+重复投递同一取消指令不会产生新任务。手机保留已取消的规则标识，避免离线积压的旧指令重新启用它。修改已登记的任务时，先取消旧规则，再使用**全新的 `schedule_id` 和 `cmd_id`** 创建。删除电脑上的 JSON 文件不会取消手机已登记的规则。
 
 ## 协议和重试
 

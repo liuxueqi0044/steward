@@ -36,6 +36,10 @@ internal class Handoff(private val db: Ledger, private val box: Mailbox, private
         put("cmd_id", redact(command.cmd_id))
         put("strategy", redact(command.strategy))
         put("auto_execute", command.auto_execute)
+        if (command.schedule != null) {
+            put("schedule_id", redact(command.ruleId))
+            put("schedule_kind", command.schedule.kind.orEmpty())
+        }
     }
 
     fun compact(rows: List<Signal>, id: String, reason: String, hint: String, failure: String): Transfer {
@@ -107,7 +111,16 @@ internal class Handoff(private val db: Ledger, private val box: Mailbox, private
         if (rpc != null && stageError == null &&
             (rpc.endpoint?.let { redact(it) != it } == true || rpc.attachments.any { redact(it) != it }))
             stageError = "电脑工具路径或附件名包含敏感信息，已停止调用"
+        val checkpoint = if (permitted) db.runById(id) else null
         val metadata = buildJsonObject {
+            if (checkpoint != null) {
+                put("status", if (reason == "REPORT") "DONE" else if (reason.startsWith("WAITING_")) reason else "PARKED")
+                put("episode", checkpoint.episode)
+                put("max_episodes", checkpoint.maxEpisodes)
+                put("total_steps", checkpoint.totalSteps)
+                if (checkpoint.episodeSummary.isNotBlank()) put("episode_summary", redact(checkpoint.episodeSummary))
+                if (checkpoint.wakeAtMs > 0) put("wake_at_ms", checkpoint.wakeAtMs)
+            }
             put("kind", first.kind)
             put("model", redact(opts.model))
             put("reasoning_effort", opts.reasoningEffort)

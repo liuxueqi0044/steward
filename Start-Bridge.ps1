@@ -1,3 +1,10 @@
+<#
+.SYNOPSIS
+Start Steward on a specific local address. Omitting both IPs keeps the bridge local.
+.EXAMPLE
+.\Start-Bridge.ps1 -ComputerIP 100.75.12.8 -PhoneIP 100.88.31.20
+Use the two devices' actual Tailscale addresses. The PC listens on 8788 and the phone on 8787.
+#>
 [CmdletBinding()]
 param(
     [string] $ComputerIP = '127.0.0.1',
@@ -6,6 +13,23 @@ param(
     [switch] $WithEdge
 )
 $ErrorActionPreference = 'Stop'
+function Get-StewardAddressLiteral {
+    param([string] $Address)
+    # Check literal syntax before environment setup. PcBridge enforces the network allowlist.
+    [System.Net.IPAddress] $parsed = $null
+    if ($Address.Contains('%') -or -not [System.Net.IPAddress]::TryParse($Address, [ref] $parsed)) {
+        throw 'Use a literal IP address without a URL, port or interface suffix.'
+    }
+    if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+        $parsed.ToString() -cne $Address) {
+        throw 'Use all four decimal octets of the IPv4 address.'
+    }
+    return $parsed.ToString()
+}
+if (-not $TestOnly) {
+    $ComputerIP = Get-StewardAddressLiteral $ComputerIP
+    if ($PhoneIP) { $PhoneIP = Get-StewardAddressLiteral $PhoneIP }
+}
 $bridge = Join-Path $PSScriptRoot 'PcBridge'
 $python = Join-Path $bridge '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) {
@@ -33,7 +57,8 @@ try {
     } else {
         $env:STEWARD_BIND = $ComputerIP
         $env:STEWARD_PORT = '8788'
-        $env:STEWARD_PHONE_URL = if ($PhoneIP) { "http://$($PhoneIP):8787" } else { '' }
+        $phoneHost = if ($PhoneIP.Contains(':')) { "[$PhoneIP]" } else { $PhoneIP }
+        $env:STEWARD_PHONE_URL = if ($PhoneIP) { "http://$($phoneHost):8787" } else { '' }
         if (-not $env:STEWARD_TOKEN) {
             $secret = Read-Host 'Pairing token (32-256 ASCII characters)' -AsSecureString
             $env:STEWARD_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password

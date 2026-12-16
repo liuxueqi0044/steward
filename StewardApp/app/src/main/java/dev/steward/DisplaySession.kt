@@ -20,6 +20,8 @@ import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.Keep
 import java.nio.ByteBuffer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
 internal const val WORK_WIDTH = 1440
@@ -30,26 +32,34 @@ internal object DisplayFlags {
         DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
     // Android 14 platform flags absent from the public SDK. The system decides whether to grant them.
     private const val SUPPORTS_TOUCH = 1 shl 6
+    private const val SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
     private const val TRUSTED = 1 shl 10
-    // Android 14: let the workspace keep input focus without becoming the top display.
+    // Android 14: allow independent focus and local IME so keyboard-driven popups render on the workspace.
     private const val OWN_FOCUS = 1 shl 14
-    private const val STEAL_TOP_FOCUS_DISABLED = 1 shl 16
+    private const val CORE_ENHANCED = BASE or SUPPORTS_TOUCH or TRUSTED
+    private const val DECOR_ENHANCED = CORE_ENHANCED or SHOULD_SHOW_SYSTEM_DECORATIONS
 
     data class Created<T : Any>(val handle: T, val usedEnhancedFlags: Boolean)
 
     fun <T : Any> create(verifiedShell: Boolean, sdk: Int = android.os.Build.VERSION.SDK_INT, factory: (Int) -> T?): Created<T> {
         if (verifiedShell) {
-            val enhanced = try {
-                val focusFlags = if (sdk >= 34) OWN_FOCUS or STEAL_TOP_FOCUS_DISABLED else 0
-                factory(BASE or SUPPORTS_TOUCH or TRUSTED or focusFlags)
-            } catch (_: SecurityException) {
-                null
-            } catch (_: UnsupportedOperationException) {
-                null
-            } catch (_: IllegalArgumentException) {
-                null
+            val candidates = if (sdk >= 34) {
+                listOf(DECOR_ENHANCED or OWN_FOCUS, CORE_ENHANCED or OWN_FOCUS, CORE_ENHANCED)
+            } else {
+                listOf(DECOR_ENHANCED, CORE_ENHANCED)
             }
-            if (enhanced != null) return Created(enhanced, true)
+            for (flags in candidates) {
+                val enhanced = try {
+                    factory(flags)
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: UnsupportedOperationException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                if (enhanced != null) return Created(enhanced, true)
+            }
         }
         // A rejected enhanced request gets one ordinary attempt, using the same surface.
         return Created(checkNotNull(factory(BASE)) { "设备未允许创建独立屏幕" }, false)
@@ -141,6 +151,16 @@ class DisplayWorker @Keep constructor(private val context: Context) : IDisplaySe
         }
     }
 
+    private fun enableLocalIme(displayId: Int) {
+        runCatching {
+            val wmg = Class.forName("android.view.WindowManagerGlobal")
+            val wm = wmg.getMethod("getWindowManagerService").invoke(null) ?: return
+            // WindowManager.DISPLAY_IME_POLICY_LOCAL = 0
+            wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(wm, displayId, 0)
+        }
+    }
+
     @Synchronized override fun create(output: Surface): Int {
         return try {
             verifyCaller()
@@ -151,7 +171,9 @@ class DisplayWorker @Keep constructor(private val context: Context) : IDisplaySe
                 val owner = shellDisplayContext(context, Process.myUid())
                 val created = display(owner, output, verifiedShell = true)
                 active = created
-                created.handle.display.displayId
+                val displayId = created.handle.display.displayId
+                if (displayId > 0) enableLocalIme(displayId)
+                displayId
             } finally {
                 Binder.restoreCallingIdentity(identity)
             }
@@ -201,10 +223,28 @@ class DisplaySession(private val app: Context, private val status: (String) -> U
     private var pending = false
     private var last: Image? = null
     private var receivedAtMs = 0L
+    private val readyLock = Any()
+    private var readySignal: CompletableDeferred<Unit>? = null
     private val args = Shizuku.UserServiceArgs(ComponentName(app, DisplayWorker::class.java))
-        .daemon(false).processNameSuffix("display").version(7)
+        .daemon(false).processNameSuffix("display").version(8)
     @Volatile var id: Int? = null
         private set
+
+    private fun beginReady() = synchronized(readyLock) {
+        readySignal?.complete(Unit)
+        CompletableDeferred<Unit>().also { readySignal = it }
+    }
+
+    private fun completeReady() = synchronized(readyLock) {
+        readySignal?.complete(Unit)
+        readySignal = null
+    }
+
+    internal suspend fun awaitReady(timeoutMs: Long = 3_000L) {
+        if (id != null) return
+        val signal = synchronized(readyLock) { readySignal } ?: return
+        withTimeoutOrNull(timeoutMs) { signal.await() }
+    }
 
     private val permission = Shizuku.OnRequestPermissionResultListener { code, result ->
         if (code == 281 && pending) {
@@ -227,6 +267,7 @@ class DisplaySession(private val app: Context, private val status: (String) -> U
                 .onSuccess { enhanced ->
                     val mode = if (enhanced) "已请求触控与可信标志" else "已回退公共标志"
                     status("Shizuku 工作屏 #$id · 1440 × 2560 · $mode · 触控待验证")
+                    completeReady()
                 }
                 .onFailure { error ->
                     close()
@@ -244,12 +285,18 @@ class DisplaySession(private val app: Context, private val status: (String) -> U
         }
     }
 
-    fun start(useShizuku: Boolean) {
+    fun start(useShizuku: Boolean, requestPermission: Boolean = true) {
+        // An automatic restart must not replace a live display or interrupt a manual authorization.
+        if (!requestPermission && (id != null || connection != null || pending)) return
         close()
         try {
             if (useShizuku) {
                 check(Shizuku.pingBinder() && Shizuku.getUid() == 2000) { "请先启动 Shizuku（ADB 模式）" }
                 if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    if (!requestPermission) {
+                        status("未授予 Shizuku 权限，已跳过自动建屏")
+                        return
+                    }
                     pending = true
                     Shizuku.addRequestPermissionResultListener(permission)
                     Shizuku.requestPermission(281)
@@ -264,6 +311,7 @@ class DisplaySession(private val app: Context, private val status: (String) -> U
             if (useShizuku) {
                 val binding = newConnection()
                 connection = binding
+                beginReady()
                 status("正在连接 Shizuku…")
                 Shizuku.bindUserService(args, binding)
             } else {
@@ -351,6 +399,7 @@ class DisplaySession(private val app: Context, private val status: (String) -> U
     @Synchronized override fun close() {
         id = null
         pending = false
+        completeReady()
         Shizuku.removeRequestPermissionResultListener(permission)
         val unbind = connection
         connection = null

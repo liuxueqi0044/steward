@@ -54,7 +54,10 @@ class Settings(context: Context) {
         prefs.getBoolean("overwriteDraft", false), treeUri,
         reasoningEffort = prefs.getString("reasoningEffort", null)?.takeIf { it in Options.REASONING_EFFORTS }
             ?: Options.DEFAULT_REASONING_EFFORT,
-        workscreenOnly = prefs.getBoolean("workscreenOnly", false)
+        workscreenOnly = prefs.getBoolean("workscreenOnly", false),
+        autoStartWorkDisplay = prefs.getBoolean("autoStartWorkDisplay", false),
+        dailyTokenBudget = if (prefs.contains("dailyTokenBudget")) prefs.getLong("dailyTokenBudget", 0L) else null,
+        dailyCallLimit = prefs.getInt("dailyCallLimit", Options.DEFAULT_DAILY_CALL_LIMIT)
     )
 
     fun save(o: Options) {
@@ -65,6 +68,12 @@ class Settings(context: Context) {
             .putString("reasoningEffort", o.reasoningEffort)
             .putBoolean("overwriteDraft", o.overwriteDraft)
             .putBoolean("workscreenOnly", o.workscreenOnly)
+            .putBoolean("autoStartWorkDisplay", o.autoStartWorkDisplay)
+            .putInt("dailyCallLimit", o.dailyCallLimit)
+            .apply {
+                if (o.dailyTokenBudget == null) remove("dailyTokenBudget")
+                else putLong("dailyTokenBudget", o.dailyTokenBudget)
+            }
             .putString("treeUri", o.treeUri)
             .putString("phone", o.phoneIp).putString("pc", o.pcIp).putString("token", encrypt(o.token))
             .putString("limit", o.limit?.toString()).apply()

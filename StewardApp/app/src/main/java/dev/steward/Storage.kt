@@ -2,6 +2,7 @@ package dev.steward
 
 import android.content.Context
 import androidx.room.*
+import androidx.sqlite.db.SupportSQLiteQuery
 import dev.steward.core.*
 import kotlinx.coroutines.flow.Flow
 
@@ -34,6 +35,43 @@ data class Transition(val from_state: String, val intent_label: String, val acti
 
 @Dao
 interface Ledger {
+    @Query("SELECT * FROM task_runs WHERE taskId=:id")
+    suspend fun runById(id: String): TaskRun?
+    @Upsert suspend fun saveRun(run: TaskRun)
+    @Query("UPDATE events SET state=:state, note=:note, changed=:at WHERE batch=:id")
+    suspend fun updateBatch(id: String, state: String, note: String, at: Long)
+    @Transaction suspend fun saveWait(run: TaskRun) {
+        saveRun(run)
+        updateBatch(run.taskId, run.status, if (run.status == "WAITING_USER") "等待本人验证" else "等待对方回复", run.updatedAt)
+    }
+    @Query("""SELECT * FROM task_runs WHERE status='WAITING_REPLY' AND wakePkg=:pkg AND wakeConversation=:chat
+        AND wakeAtMs>:now AND updatedAt<=:arrived ORDER BY updatedAt,taskId LIMIT 1""")
+    suspend fun waitingReply(pkg: String, chat: String, now: Long, arrived: Long): TaskRun?
+    @Query("UPDATE task_runs SET status='RUNNING' WHERE taskId=:id AND status='RESUMING' AND updatedAt=:at")
+    suspend fun beginResume(id: String, at: Long): Int
+    @Query("SELECT * FROM task_runs WHERE status=:status ORDER BY createdAt,taskId")
+    suspend fun runsWithStatus(status: String): List<TaskRun>
+    @Query("SELECT * FROM events WHERE batch=:id ORDER BY id")
+    suspend fun eventsForBatch(id: String): List<Event>
+    @Query("UPDATE task_runs SET status=:status,updatedAt=:at WHERE taskId=:id")
+    suspend fun markRun(id: String, status: String, at: Long)
+
+    @Query("SELECT * FROM memory_facts WHERE scope=:scope AND entity=:entity AND factKey=:factKey")
+    suspend fun fact(scope: String, entity: String, factKey: String): MemoryFact?
+    @Upsert suspend fun upsertFactById(row: MemoryFact)
+    @Transaction
+    suspend fun putFact(row: MemoryFact) {
+        // Room's @Upsert matches the primary key, not the composite unique index.
+        val old = fact(row.scope, row.entity, row.factKey)
+        upsertFactById(row.copy(id = old?.id ?: 0L))
+    }
+    @RawQuery suspend fun searchFacts(query: SupportSQLiteQuery): List<MemoryFact>
+    @Insert suspend fun addAction(row: ActionEntry): Long
+    @Query("SELECT * FROM action_ledger WHERE pkg=:pkg AND createdAt>=:since ORDER BY createdAt DESC,id DESC LIMIT 10")
+    suspend fun recentActions(pkg: String, since: Long): List<ActionEntry>
+    @Query("SELECT * FROM action_ledger WHERE taskId=:id ORDER BY id")
+    suspend fun actionsForTask(id: String): List<ActionEntry>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(row: Event): Long
     @Query("SELECT * FROM events WHERE state='QUEUED' ORDER BY id") suspend fun pending(): List<Event>
     @Query("SELECT * FROM events WHERE state='RUNNING' ORDER BY id") suspend fun interrupted(): List<Event>
@@ -43,8 +81,22 @@ interface Ledger {
         AND kind IN ('NOTIFICATION','SENT') AND id < :beforeId AND (`key`=:notificationKey OR :notificationKey IS NULL)
         ORDER BY id DESC LIMIT 100""")
     suspend fun conversation(pkg: String, chat: String, notificationKey: String?, beforeId: Long): List<Event>
-    @Query("DELETE FROM events WHERE state IN ('DONE','SENT') AND changed < :beforeMs")
-    suspend fun prune(beforeMs: Long): Int
+    @Query("DELETE FROM events WHERE substr(batch,1,5)!='rule_' AND state IN ('DONE','SENT') AND changed < :beforeMs")
+    suspend fun pruneEvents(beforeMs: Long): Int
+    @Query("DELETE FROM memory_facts WHERE expiresAt<=:now")
+    suspend fun expireFacts(now: Long): Int
+    @Query("""DELETE FROM task_runs WHERE substr(taskId,1,5)!='rule_' AND status IN ('DONE','PARKED','CANCELLED') AND updatedAt < :beforeMs
+        AND NOT EXISTS (SELECT 1 FROM transfers WHERE transfers.taskId=task_runs.taskId)""")
+    suspend fun pruneRuns(beforeMs: Long)
+    @Query("DELETE FROM action_ledger WHERE createdAt < :beforeMs")
+    suspend fun pruneActions(beforeMs: Long)
+    @Transaction
+    suspend fun prune(beforeMs: Long): Int {
+        expireFacts(System.currentTimeMillis())
+        pruneRuns(beforeMs)
+        pruneActions(beforeMs)
+        return pruneEvents(beforeMs)
+    }
     @Transaction
     suspend fun recordReply(signal: Signal, text: String, channel: String) {
         val now = System.currentTimeMillis()
@@ -84,7 +136,9 @@ interface Ledger {
     suspend fun markToolFailure(id: String, note: String, at: Long)
     @Transaction
     suspend fun rejectedTool(id: String, note: String) {
-        markToolFailure(id, note, System.currentTimeMillis())
+        val at = System.currentTimeMillis()
+        markToolFailure(id, note, at)
+        markRun(id, "PARKED", at)
         ack(id)
     }
     @Query("UPDATE transfers SET error=:message,attempts=attempts+1 WHERE taskId=:id")
@@ -103,21 +157,32 @@ interface Ledger {
 
     @Transaction
     suspend fun finish(ids: List<Long>, state: String, batch: String, note: String, transfer: Transfer?) {
-        update(ids, state, batch, note)
+        val at = System.currentTimeMillis()
+        update(ids, state, batch, note, at)
+        when (state) {
+            "PENDING_SYNC", "DONE" -> markRun(batch, "DONE", at)
+            "PARKED", "CANCELLED" -> markRun(batch, state, at)
+            "FAILED" -> markRun(batch, "PARKED", at)
+        }
         if (transfer != null) queue(transfer)
     }
 }
 
-@Database(entities = [Event::class, SkillRow::class, Memory::class, Transfer::class, Transition::class], version = 1)
+@Database(entities = [Event::class, SkillRow::class, Memory::class, Transfer::class, Transition::class,
+    TaskRun::class, MemoryFact::class, ActionEntry::class], version = 2, exportSchema = true)
 abstract class StewardDb : RoomDatabase() {
     abstract fun ledger(): Ledger
     companion object {
         fun get(ctx: Context): StewardDb = (ctx.applicationContext as StewardApplication).database
+        fun builder(ctx: Context, name: String = "steward.db") =
+            Room.databaseBuilder(ctx.applicationContext, StewardDb::class.java, name)
+                .addMigrations(MIGRATION_1_2)
+                .addCallback(FactIndex)
     }
 }
 
 class StewardApplication : android.app.Application() {
     val database: StewardDb by lazy {
-        Room.databaseBuilder(this, StewardDb::class.java, "steward.db").build()
+        StewardDb.builder(this).build()
     }
 }

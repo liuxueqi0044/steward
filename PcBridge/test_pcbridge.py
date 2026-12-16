@@ -15,6 +15,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 import uvicorn
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from pcbridge import (
@@ -25,6 +26,7 @@ from pcbridge import (
     create_app,
     private_address,
     ticket_brief,
+    validate_command,
 )
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -159,7 +161,7 @@ def test_endpoints_require_authentication(tmp_path):
         assert client.get("/docs").status_code == 404
         assert client.get("/openapi.json").status_code == 404
         assert client.get("/health").json()["phone_configured"] is False
-        assert client.get("/health").json()["version"] == "0.3.2"
+        assert client.get("/health").json()["version"] == "0.4.0"
 
 
 def test_mailbox_idempotence_and_unicode(tmp_path):
@@ -337,6 +339,135 @@ def test_retried_legacy_report_is_accepted_only_if_unchanged(tmp_path):
         brief.write_bytes(edited)
         assert client.post("/inbox", json=body).status_code == 409
         assert brief.read_bytes() == edited
+
+
+@pytest.mark.parametrize(
+    ("reason", "status", "heading"),
+    [
+        ("REPORT", "DONE", "任务汇报"),
+        ("WAITING_USER", "WAITING_USER", "等待机主验证"),
+        ("WAITING_REPLY", "WAITING_REPLY", "等待对方回复"),
+        ("DAILY_BUDGET", "PARKED", "每日 API 预算已用尽"),
+    ],
+)
+def test_task_progress_and_unmodified_v03_retries(tmp_path, reason, status, heading):
+    summary = "已核实两篇资料。\n```\n# 外部标题"
+    body = dict(
+        TICKET,
+        reason=reason,
+        context={
+            "status": status, "episode": 2, "max_episodes": 3, "total_steps": 21,
+            "episode_summary": summary, "schedule_id": "morning_01",
+            "wake_at_ms": 1797362042000,
+        },
+    )
+    with local_client(tmp_path) as client:
+        assert client.post("/inbox", json=body).json()["created"]
+        path = tmp_path / "inbox/task_01.md"
+        md = path.read_text("utf8")
+        assert md.startswith(f"# {heading} ")
+        assert "执行阶段  2 / 3" in md and "累计步数  21" in md
+        assert "定时任务 ID  morning_01" in md and "唤醒时间（UTC）  2026-" in md
+        assert "## 阶段摘要\n\n````text\n" + summary + "\n````" in md
+        if reason != "REPORT":
+            assert "## 机主提示" in md and "请由机主主动处理" not in md
+        assert client.post("/inbox", json=body).json()["created"] is False
+        original = ticket_brief(body, progress=False)
+        assert original != path.read_bytes()
+        path.write_bytes(original)
+        assert client.post("/inbox", json=body).json()["created"] is False
+        assert path.read_bytes() == original
+        altered = original.replace(b"task_01", b"task_09")
+        path.write_bytes(altered)
+        assert client.post("/inbox", json=body).status_code == 409
+        assert path.read_bytes() == altered
+
+
+SCHEDULED = dict(
+    COMMAND, cmd_id="morning_create", strategy="AGENT_TASK", auto_execute=True,
+    max_episodes=2, allow_wait=True, schedule_id="morning",
+    schedule={"kind": "DAILY", "daily_hhmm": "08:30", "enabled": True},
+)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"max_episodes": value} for value in (True, 0, 6, 2.0, "3", None)
+    ] + [
+        {"allow_wait": 1}, {"allow_wait": "true"}, {"allow_wait": None},
+        {"strategy": "REMOTE_INPUT"}, {"auto_execute": False}, {"auto_execute": 1},
+        {"reply_text": " "}, {"schedule_id": "../bad"}, {"schedule_id": "NUL"},
+        {"schedule": None}, {"schedule": 1}, {"schedule": {}},
+        {"schedule": {"kind": "ONCE", "run_at_epoch_ms": 1, "schedule_id": "other"}},
+        {"schedule": {"kind": "DAILY", "daily_hhmm": "08:30", "minutes": 20}},
+        {"schedule": {"kind": "HOURLY"}}, {"schedule": {"enabled": 0}},
+        {"schedule": {"enabled": False, "kind": "WEEKLY"}},
+        {"schedule": {"enabled": False, "run_at_epoch_ms": False}},
+        {"schedule": {"enabled": False, "daily_hhmm": "8:30"}},
+        {"schedule": {"kind": "ONCE", "run_at_epoch_ms": 1, "daily_hhmm": "25:30"}},
+    ] + [
+        {"schedule": {"kind": "ONCE", "run_at_epoch_ms": value}}
+        for value in (None, True, "1", 1.5, 0, -1, 253402300800000)
+    ] + [
+        {"schedule": {"kind": "DAILY", "daily_hhmm": value}}
+        for value in (None, 830, "", "8:30", "24:00", "00:60", "08:30:00", "０８:３０")
+    ],
+)
+def test_invalid_schedules_and_budgets_are_rejected_before_delivery(changes):
+    with pytest.raises(HTTPException) as error:
+        validate_command({**SCHEDULED, **changes})
+    assert error.value.status_code == 422
+
+
+def test_schedule_defaults_boundaries_and_nullable_android_fields():
+    validate_command(COMMAND)
+    validate_command(dict(COMMAND, reply_text=""), has_attachments=True)
+    validate_command(dict(COMMAND, max_episodes=1, allow_wait=False, schedule=None, schedule_id=None))
+    validate_command(dict(SCHEDULED, max_episodes=5, schedule={
+        "kind": "ONCE", "run_at_epoch_ms": 253402300799999, "daily_hhmm": None,
+        "schedule_id": "morning",
+    }))
+    validate_command(dict(SCHEDULED, schedule_id=None, schedule={
+        "kind": "DAILY", "run_at_epoch_ms": None, "daily_hhmm": "00:00", "schedule_id": None,
+    }))
+    validate_command(dict(SCHEDULED, schedule={
+        "kind": "ONCE", "run_at_epoch_ms": 1, "daily_hhmm": "23:59",
+    }))
+    validate_command(dict(SCHEDULED, reply_text="", auto_execute=False, schedule={
+        "kind": None, "run_at_epoch_ms": None, "daily_hhmm": None, "enabled": False,
+    }))
+
+
+def test_transparent_schedule_delivery_and_idempotent_cancel(tmp_path):
+    seen = []
+
+    def phone(request):
+        assert str(request.url) == PHONE + "/outbox"
+        assert request.headers["Authorization"] == AUTH["Authorization"]
+        seen.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    cancel = {
+        "cmd_id": "morning_cancel", "target_app": COMMAND["target_app"],
+        "conversation": COMMAND["conversation"], "strategy": "AGENT_TASK",
+        "schedule": {"schedule_id": "morning", "enabled": False},
+    }
+    directory = tmp_path / "outbox"
+    put_json(directory / "morning_create.json", SCHEDULED)
+    put_json(directory / "invalid.json", dict(SCHEDULED, cmd_id="invalid", max_episodes=True))
+    with local_client(tmp_path, phone) as client:
+        idle(client)
+        assert seen == [SCHEDULED]
+        put_json(directory / "morning_cancel.json", cancel)
+        wait_for(lambda: len(seen) == 2)
+        assert client.post("/sync").status_code == 202
+        idle(client)
+        assert seen == [SCHEDULED, cancel]
+        assert client.get("/health").json()["deliveries"] == {"sent": 2}
+    with local_client(tmp_path, phone) as client:
+        idle(client)
+        assert seen == [SCHEDULED, cancel]
 
 
 def test_large_ticket_does_not_truncate_raw_chat_or_trace(tmp_path):
@@ -696,7 +827,7 @@ def test_compare_excel_is_idempotent_across_repeated_runs(tmp_path):
         return buf.getvalue()
 
     with local_client(tmp_path) as client:
-        assert client.get("/health").json()["version"] == "0.3.2"
+        assert client.get("/health").json()["version"] == "0.4.0"
         client.put("/inbox/files/old.xlsx", content=make_xlsx(100))
         client.put("/inbox/files/new.xlsx", content=make_xlsx(125))
         spec = {

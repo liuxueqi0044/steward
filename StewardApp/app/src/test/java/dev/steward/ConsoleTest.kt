@@ -2,6 +2,8 @@ package dev.steward
 
 
 import android.content.Context
+import android.content.Intent
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -39,7 +41,7 @@ class ConsoleTest {
             val controls = views.filterIsInstance<Button>().map { it.text.toString() }
             assertTrue(controls.containsAll(listOf("保存并启动", "停止", "四条消息演练", "立即同步")))
             val switches = views.filterIsInstance<Switch>()
-            assertEquals(5, switches.size)
+            assertEquals(6, switches.size)
             assertTrue(switches.none { it.isChecked })
             assertEquals(0, controller.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
             val masks = views.filterIsInstance<EditText>().count {
@@ -52,9 +54,69 @@ class ConsoleTest {
             assertTrue(switches.single { it.text == "允许界面操作和回复兜底" }.isChecked)
             assertFalse(switches.single { it.text == "允许覆盖已有聊天草稿" }.isChecked)
             assertFalse(switches.single { it.text == "仅在独立工作屏执行界面操作" }.isChecked)
+            assertFalse(switches.single { it.text == "启动服务时自动建立 Shizuku 工作屏" }.isChecked)
             master.performClick()
             assertTrue(switches.none { it.isChecked })
         } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun dailyLimitsAndDisplayAutostartAreExplicitAndPersistAcrossReopen() {
+        val app = RuntimeEnvironment.getApplication()
+        val settings = Settings(app)
+        val legacy = settings.read()
+        assertFalse(legacy.autoStartWorkDisplay)
+        assertEquals(300, legacy.dailyCallLimit)
+        assertNull(legacy.dailyTokenBudget)
+        for (bad in listOf(legacy.copy(dailyCallLimit = 0), legacy.copy(dailyCallLimit = -1),
+            legacy.copy(dailyTokenBudget = 0L), legacy.copy(dailyTokenBudget = -1L))) {
+            assertThrows(IllegalArgumentException::class.java) { settings.save(bad) }
+        }
+        val custom = legacy.copy(autoStartWorkDisplay = true, dailyCallLimit = 15, dailyTokenBudget = 3_000_000_000L)
+        repeat(2) { visit ->
+            val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+            try {
+                val views = descendants(activity.get().window.decorView)
+                val auto = views.filterIsInstance<Switch>().single { it.text == "启动服务时自动建立 Shizuku 工作屏" }
+                val (calls, tokens) = views.filterIsInstance<EditText>().filter { it.inputType == InputType.TYPE_CLASS_NUMBER }
+                val save = views.filterIsInstance<Button>().single { it.text == "保存并启动" }
+                if (visit == 0) {
+                    assertEquals("300", calls.text.toString())
+                    assertEquals("", tokens.text.toString())
+                    auto.performClick()
+                    calls.setText("15")
+                    tokens.setText("3000000000")
+                    save.performClick()
+                    assertEquals(custom, settings.read())
+                } else {
+                    assertTrue(auto.isChecked)
+                    assertEquals("15", calls.text.toString())
+                    assertEquals("3000000000", tokens.text.toString())
+                    tokens.setText("")
+                    save.performClick()
+                    assertEquals(custom.copy(dailyTokenBudget = null), settings.read())
+                }
+            } finally { activity.pause().stop().destroy() }
+        }
+    }
+
+    @Test fun serviceAutostartWithoutShizukuIsSilentAndDoesNotReplaceALiveDisplay() {
+        val app = RuntimeEnvironment.getApplication()
+        val options = Options(autoStartWorkDisplay = true)
+        Settings(app).save(options)
+        val service = Robolectric.buildService(StewardService::class.java).create()
+        try {
+            val intent = Intent(app, StewardService::class.java)
+            service.get().onStartCommand(intent, 0, 1)
+            assertEquals(options, StewardService.runtime?.options)
+            assertEquals(0, StewardService.activeDisplayId())
+            assertTrue(StewardService.displayInfo.value.contains("Shizuku"))
+            val screen = checkNotNull(StewardService.workDisplay)
+            screen.start(false)
+            val id = checkNotNull(screen.id)
+            Settings(app).save(options.copy(dailyCallLimit = 99))
+            service.get().onStartCommand(intent, 0, 2)
+            assertEquals(id, StewardService.activeDisplayId())
+        } finally { service.destroy() }
     }
 
     @Test fun productionRuntimeRecoversInterruptedActionsAndMergesTheOfflineDemo() {
@@ -153,5 +215,23 @@ class ConsoleTest {
             val picker = descendants(reopened.get().window.decorView).filterIsInstance<Spinner>().single()
             assertEquals("high", picker.selectedItem)
         } finally { reopened.pause().stop().destroy() }
+    }
+
+    @Test fun eventStateLabelCoversAllV04StatesWithoutFallingBackToFailed() {
+        val expected = mapOf(
+            "DONE" to "完成",
+            "PENDING_SYNC" to "待传电脑",
+            "PARKED" to "挂起",
+            "QUEUED" to "等待",
+            "RUNNING" to "执行中",
+            "WAITING_REPLY" to "等回复",
+            "WAITING_USER" to "等验证",
+            "SCHEDULED" to "已定时",
+            "CANCELLED" to "已取消",
+            "UNKNOWN" to "失败"
+        )
+        for ((state, label) in expected) {
+            assertEquals(state, label, eventStateLabel(state))
+        }
     }
 }

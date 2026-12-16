@@ -23,7 +23,7 @@ internal fun AccessibilityNodeInfo.checkInput() {
     if (isPassword || isPassword(inputType) ||
         (Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive) ||
         isEditable && (UiSemantics.requiresUser(hintText) || UiSemantics.requiresUser(contentDescription))
-    ) throw UiBlocked("敏感输入或验证页面需要本人操作")
+    ) throw UiVerification("敏感输入或验证页面需要本人操作")
 }
 
 internal fun AccessibilityNodeInfo.value(): String = if (isShowingHintText) "" else text?.toString().orEmpty()

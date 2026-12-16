@@ -1,6 +1,7 @@
 package dev.steward
 
 import dev.steward.core.Command
+import dev.steward.core.Schedule
 import dev.steward.core.Ticket
 import dev.steward.core.Skill
 import dev.steward.core.Trigger
@@ -12,11 +13,13 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
@@ -79,6 +82,7 @@ class PairedBridgeTest {
         val apiKey = "mock-paired-api-key"
         val fixture = "synthetic-screen-pixels".toByteArray()
         val encoded = java.util.Base64.getEncoder().encodeToString(fixture)
+        val armed = ConcurrentHashMap<String, TaskRun>()
         val runtime = StewardRuntime(app, Options(packages = setOf("com.example.im"),
             auto = true, ui = true, apiKey = apiKey, pcIp = "127.0.0.1", phoneIp = "127.0.0.1", token = token),
             modelEndpoint = "http://127.0.0.1:${model.port}/chat/completions",
@@ -88,7 +92,10 @@ class PairedBridgeTest {
                     "see_screen" -> Observation("工作屏 JPEG 720×1280", "card", image = ScreenImage(fixture, "auto"))
                     else -> error("Unexpected tool")
                 }
-            } })
+            } }, wake = object : WakeEffects {
+                override fun arm(run: TaskRun) { armed[run.taskId] = run }
+                override fun disarm(run: TaskRun) { armed.remove(run.taskId) }
+            })
         try {
             runBlocking(Dispatchers.IO) {
                 suspend fun until(predicate: suspend () -> Boolean) {
@@ -138,6 +145,7 @@ class PairedBridgeTest {
                     db.skills().size == 2 && db.duplicate("cmd:cmd_demo")?.state == "PARKED" &&
                         http.newCall(status).execute().use { response ->
                             val health = wire.parseToJsonElement(response.body!!.string()).jsonObject
+                            assertEquals("0.4.0", health.str("version"))
                             health["deliveries"]!!.jsonObject["sent"]?.jsonPrimitive?.int == 3
                         }
                 }
@@ -237,6 +245,80 @@ class PairedBridgeTest {
                 for (secret in listOf(apiKey, token, "private-model-transcript", "data:image", encoded)) {
                     assertFalse("Private content in report", material.contains(secret))
                 }
+
+                suspend fun scheduledRoundTrip() {
+                    // The real bridge forwards the scheduled envelope. A fake alarm captures the rule,
+                    // so this test can deliver duplicate due callbacks without waiting for a real clock.
+                    val due = System.currentTimeMillis() - 100L
+                    val scheduled = Command("cmd_scheduled_report", command.target_app, "定时调研",
+                        strategy = "AGENT_TASK", reply_text = "整理本次定时调研结果", auto_execute = true,
+                        max_episodes = 2, allow_wait = true,
+                        schedule = Schedule(kind = "ONCE", run_at_epoch_ms = due, schedule_id = "paired_once"))
+                    val body = wire.encodeToString(scheduled)
+                    val ruleId = "rule_${scheduled.ruleId}"
+                    val tick = "tick:$ruleId:$due"
+                    File(folder, "outbox/${scheduled.cmd_id}.json").writeText(body)
+                    until { armed[ruleId] != null && db.duplicate("cmd:${scheduled.cmd_id}")?.state == "SCHEDULED" }
+                    val rule = checkNotNull(armed[ruleId])
+                    assertEquals(ruleId, rule.taskId)
+                    assertEquals(due, rule.wakeAtMs)
+                    assertEquals("ONCE", rule.scheduleKind)
+                    assertEquals(2, rule.maxEpisodes)
+                    assertEquals(scheduled, wire.decodeFromString<Command>(rule.scheduleSpec))
+                    assertEquals(ruleId, db.duplicate("cmd:${scheduled.cmd_id}")!!.batch)
+                    assertNull(db.duplicate(tick))
+                    assertEquals(3, model.requestCount)
+
+                    // Simulate a lost delivery ACK by replaying the exact same POST at phone ingress.
+                    val retry = Request.Builder().url("http://127.0.0.1:8787/outbox")
+                        .header("Authorization", "Bearer $token").post(body.toRequestBody(jsonType)).build()
+                    http.newCall(retry).execute().use { assertEquals(202, it.code) }
+                    assertEquals(rule, db.runById(ruleId))
+                    assertEquals(listOf(rule), armed.values.toList())
+                    assertEquals(1, db.eventsForBatch(ruleId).size)
+                    assertNull(db.duplicate(tick))
+
+                    val resultText = "定时调研已完成，仅执行一次。"
+                    model.enqueue(call("finish", buildJsonObject { put("summary", resultText) }))
+                    repeat(2) { runtime.onDue(rule.taskId, rule.wakeAtMs) }
+                    until { db.duplicate(tick)?.state in setOf("PENDING_SYNC", "DONE", "PARKED") }
+                    until { db.duplicate(tick)?.state in setOf("DONE", "PARKED") && db.transfers().isEmpty() }
+                    val occurrence = checkNotNull(db.duplicate(tick))
+                    assertEquals(occurrence.note, "DONE", occurrence.state)
+                    // A fast loopback ACK can precede the first query. Only the PENDING_SYNC → DONE
+                    // transaction appends this confirmation to the original pending report note.
+                    assertTrue(occurrence.note.contains("报告待上传电脑"))
+                    assertTrue(occurrence.note.contains("电脑已确认收到"))
+                    assertNotEquals(ruleId, occurrence.batch)
+                    assertNotEquals(completed.batch, occurrence.batch)
+                    assertEquals("DONE", db.runById(ruleId)?.status)
+                    assertEquals(listOf(occurrence), db.eventsForBatch(occurrence.batch))
+                    assertEquals(4, model.requestCount)
+                    val sent = wire.parseToJsonElement(checkNotNull(model.takeRequest(1, TimeUnit.SECONDS))
+                        .body.readUtf8()).jsonObject
+                    val task = wire.parseToJsonElement(sent.getValue("messages").jsonArray[1].jsonObject.str("content")).jsonObject
+                    assertEquals(2, task.number("max_episodes"))
+                    assertEquals(scheduled.reply_text, task.getValue("incoming").jsonArray.single().jsonPrimitive.content)
+                    val ticket = pair(occurrence.batch)
+                    assertEquals("REPORT", ticket.reason)
+                    assertEquals(resultText, ticket.suggested_action)
+                    assertEquals(listOf(scheduled.reply_text), ticket.merged_messages)
+                    assertEquals(scheduled.cmd_id, ticket.context.str("cmd_id"))
+                    assertEquals(scheduled.ruleId, ticket.context.str("schedule_id"))
+                    assertEquals("ONCE", ticket.context.str("schedule_kind"))
+                    assertEquals("DONE", ticket.context.str("status"))
+                    assertEquals(1, ticket.context.number("episode"))
+                    assertEquals(2, ticket.context.number("max_episodes"))
+                    assertEquals(1, ticket.context.number("total_steps"))
+                    val markdown = File(inbox, "${occurrence.batch}.md").readText()
+                    assertTrue(markdown.startsWith("# 任务汇报 `${occurrence.batch}`"))
+                    assertTrue(markdown.contains("## 执行进度"))
+                    assertTrue(markdown.contains("执行阶段  1 / 2"))
+                    assertTrue(markdown.contains("累计步数  1"))
+                    assertTrue(markdown.contains("定时任务 ID  ${scheduled.ruleId}"))
+                    assertTrue(markdown.contains(resultText))
+                }
+                scheduledRoundTrip()
             }
         } catch (e: Throwable) {
             throw AssertionError("PC output: " + File(folder, "pc.log").readText().takeLast(1200) +

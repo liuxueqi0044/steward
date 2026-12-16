@@ -72,8 +72,14 @@ class StewardIme : InputMethodService() {
         super.onDestroy()
     }
 
+    override fun onEvaluateInputViewShown(): Boolean {
+        super.onEvaluateInputViewShown()
+        return true
+    }
+
     override fun onCreateInputView(): View = Button(this).apply {
         setText(dev.steward.R.string.ime_switch)
+        minHeight = (resources.displayMetrics.density * 72).toInt()
         setOnClickListener { getSystemService(InputMethodManager::class.java).showInputMethodPicker() }
     }
 

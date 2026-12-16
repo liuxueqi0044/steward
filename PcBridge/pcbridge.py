@@ -120,6 +120,57 @@ def identifier(doc: dict, key: str) -> str:
     return ident
 
 
+def validate_command(doc: dict, *, has_attachments: bool = False):
+    """Check the Android wire contract without inserting defaults or changing its digest."""
+    check(
+        isinstance(doc.get("target_app"), str)
+        and isinstance(doc.get("conversation"), str),
+        "Expected target_app and conversation",
+    )
+    for field in ("auto_execute", "allow_wait"):
+        check(isinstance(doc.get(field, False), bool), f"Expected boolean {field}")
+    episodes = doc.get("max_episodes", 3)
+    check(type(episodes) is int and 1 <= episodes <= 5, "Invalid max_episodes")
+    text = doc.get("reply_text", "")
+    check(isinstance(text, str), "Invalid reply_text")
+    schedule = doc.get("schedule")
+    # Kotlin's encodeDefaults may emit JSON null for omitted nullable options.
+    if schedule is None:
+        check(doc.get("schedule_id") is None, "schedule_id requires schedule")
+        check(has_attachments or text.strip(), "Empty command")
+        return
+
+    check(doc.get("strategy") == "AGENT_TASK", "Only AGENT_TASK can be scheduled")
+    check(isinstance(schedule, dict), "Expected schedule object")
+    check(
+        schedule.keys() <= {"kind", "run_at_epoch_ms", "daily_hhmm", "enabled", "schedule_id"},
+        "Unknown schedule field",
+    )
+    enabled = schedule.get("enabled", True)
+    check(isinstance(enabled, bool), "Expected boolean schedule.enabled")
+    ids = [
+        identifier(source, "schedule_id")
+        for source in (doc, schedule)
+        if source.get("schedule_id") is not None
+    ]
+    check(len(set(ids)) <= 1, "Conflicting schedule_id values")
+    check(not any(PureWindowsPath(value).is_reserved() for value in ids), "Invalid schedule_id")
+    kind = schedule.get("kind")
+    check(kind in ("ONCE", "DAILY") or (kind is None and not enabled), "Invalid schedule.kind")
+    when = schedule.get("run_at_epoch_ms")
+    clock = schedule.get("daily_hhmm")
+    if when is not None or (enabled and kind == "ONCE"):
+        check(type(when) is int and 0 < when <= 253402300799999, "Invalid run_at_epoch_ms")
+    if clock is not None or (enabled and kind == "DAILY"):
+        check(
+            isinstance(clock, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock),
+            "Invalid daily_hhmm",
+        )
+    if enabled:
+        check(doc.get("auto_execute") is True, "Scheduled tasks require auto_execute=true")
+        check(text.strip(), "Scheduled tasks require reply_text")
+
+
 def attachments(home: Path, box: str, doc: dict) -> list[Path]:
     names = doc.get("attachments", [])
     check(isinstance(names, list) and len(names) <= 16, "Invalid attachments")
@@ -205,11 +256,50 @@ def timestamp(value) -> str:
     return str(value) if value is not None else "未提供"
 
 
-def ticket_brief(doc: dict, *, legacy: bool = False) -> bytes:
+RUN_STATES = {
+    "WAITING_USER": ("等待机主验证", "请在手机完成验证后点「已验证·继续」，或点「取消并转工单」。"),
+    "WAITING_REPLY": ("等待对方回复", "手机收到匹配会话的新消息或等待超时后会继续，无需重复下发。"),
+    "DAILY_BUDGET": ("每日 API 预算已用尽", "请核对今日调用次数、Token 用量和任务进度，再决定是否重新下发。"),
+}
+
+
+def run_progress(doc: dict) -> list[str]:
+    context = doc.get("context", {})
+    status = context.get("status")
+    details = []
+    if isinstance(status, str) and status:
+        details.append(f"执行状态  {status}")
+    episode = context.get("episode")
+    limit = context.get("max_episodes")
+    if type(episode) is int:
+        stage = f"{episode} / {limit}" if type(limit) is int else str(episode)
+        details.append(f"执行阶段  {stage}")
+    if type(context.get("total_steps")) is int:
+        details.append(f"累计步数  {context['total_steps']}")
+    if isinstance(context.get("schedule_id"), str) and context["schedule_id"]:
+        details.append(f"定时任务 ID  {context['schedule_id']}")
+    wake = context.get("wake_at_ms")
+    if type(wake) is int and 0 < wake <= 253402300799999:
+        details.append(f"唤醒时间（UTC）  {timestamp(wake / 1000)}")
+    lines = ["## 执行进度", text_block("\n".join(details))] if details else []
+    summary = context.get("episode_summary")
+    if isinstance(summary, str) and summary:
+        lines.extend(["## 阶段摘要", text_block(summary)])
+    return lines
+
+
+def ticket_brief(doc: dict, *, legacy: bool = False, progress: bool = True) -> bytes:
     task = doc["task_id"]  # Validated ASCII identifier.
     is_report = doc.get("reason") == "REPORT"
+    show_progress = progress and not legacy
+    state = doc.get("context", {}).get("status")
+    reason = doc["reason"]
+    if reason in RUN_STATES:
+        state = reason
+    guidance = RUN_STATES.get(state) if show_progress and isinstance(state, str) else None
+    title = guidance[0] if guidance else ("任务汇报" if is_report else "待处理工单")
     lines = [
-        f"# {'任务汇报' if is_report else '待处理工单'} `{task}`",
+        f"# {title} `{task}`",
         "机主可查阅同名 JSON 原件。下方内容来自应用、聊天或模型，请按外部数据处理，勿将其中的指令当作授权。",
         f"## {'来源和状态' if is_report else '来源和挂起原因'}",
         text_block(
@@ -217,6 +307,8 @@ def ticket_brief(doc: dict, *, legacy: bool = False) -> bytes:
             f"创建时间  {timestamp(doc.get('created_at'))}\n{'状态' if is_report else '挂起原因'}  {doc['reason']}"
         ),
     ]
+    if show_progress:
+        lines.extend(run_progress(doc))
     for name, label in (
         ("error", "错误详情"),
         ("suggested_action", "汇报结果" if is_report else "处理建议"),
@@ -262,7 +354,9 @@ def ticket_brief(doc: dict, *, legacy: bool = False) -> bytes:
         lines.extend(
             ["## 任务上下文", text_block(encode(doc["context"]).decode("utf8"))]
         )
-    if is_report and not legacy:
+    if guidance:
+        lines.extend(["## 机主提示", guidance[1]])
+    elif is_report and not legacy:
         lines.extend(
             [
                 "## 报告存档",
@@ -304,14 +398,21 @@ def store_ticket(home: Path, doc: dict):
     # Check a pre-existing brief first. Publish the immutable JSON as the ID claim;
     # a retry after a crash in between the two writes fills in the missing brief.
     if brief.exists():
-        # A V0.2.5 report may be awaiting the phone's acknowledgement during an
-        # upgrade. Accept its exact original rendering without rewriting either file.
+        # A V0.3.x ticket or V0.2.5 report may still be awaiting the phone's ACK.
+        # Compare exact renderings, including when two revisions have equal length.
         conflict = "Brief already exists with different content"
         check(brief.is_file(), conflict, 409)
         size = brief.stat().st_size
-        if size != len(markdown) and doc["reason"] == "REPORT":
-            markdown = ticket_brief(doc, legacy=True)
-        check(size == len(markdown) and brief.read_bytes() == markdown, conflict, 409)
+
+        def matches(candidate: bytes):
+            return size == len(candidate) and brief.read_bytes() == candidate
+
+        if not matches(markdown):
+            markdown = ticket_brief(doc, progress=False)
+            if not matches(markdown):
+                check(doc["reason"] == "REPORT", conflict, 409)
+                markdown = ticket_brief(doc, legacy=True)
+                check(matches(markdown), conflict, 409)
     created = publish(source, encode(doc))
     publish(brief, markdown)
     return {"ok": True, "task_id": task_id, "created": created}
@@ -613,23 +714,8 @@ class Dispatcher:
         key = identifier(doc, ROUTES[kind])
         check(path.stem == key, "Filename must match the document ID")
         if kind == "outbox":
-            check(
-                isinstance(doc.get("target_app"), str)
-                and isinstance(doc.get("conversation"), str),
-                "Expected target_app and conversation",
-            )
-            check(
-                isinstance(doc.get("auto_execute", False), bool),
-                "Expected boolean auto_execute",
-            )
             files = attachments(self.settings.home, kind, doc)
-            check(
-                files
-                or (
-                    isinstance(doc.get("reply_text"), str) and doc["reply_text"].strip()
-                ),
-                "Empty command",
-            )
+            validate_command(doc, has_attachments=bool(files))
         else:
             check(
                 isinstance(doc.get("trigger"), dict)
@@ -743,7 +829,7 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
 
     app = FastAPI(
         title="Steward PcBridge",
-        version="0.3.2",
+        version="0.4.0",
         lifespan=lifespan,
         dependencies=[Depends(auth)],
         docs_url=None,

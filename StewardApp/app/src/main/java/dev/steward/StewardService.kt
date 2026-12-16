@@ -13,6 +13,8 @@ class StewardService : Service() {
         const val STOP = "dev.steward.STOP"
         const val SYNC = "dev.steward.SYNC"
         const val UPDATE_TREE = "dev.steward.UPDATE_TREE"
+        const val RESUME_TASK = "dev.steward.RESUME_TASK"
+        const val CANCEL_TASK = "dev.steward.CANCEL_TASK"
         @Volatile var runtime: StewardRuntime? = null
             private set
         val info = MutableStateFlow("已停止")
@@ -60,6 +62,30 @@ class StewardService : Service() {
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
     }
 
+    private fun startRuntime(): StewardRuntime? {
+        val options = runCatching { Settings(this).read().also { it.validate() } }.getOrNull()
+        if (options == null) {
+            info.value = "设置无法读取，请重新保存"
+            stopSelf()
+            return null
+        }
+        runtime?.takeIf { it.options == options }?.let { return it }
+        watch?.close()
+        watch = null
+        runtime?.stop()
+        info.value = "正在启动"
+        if (options.autoStartWorkDisplay && screen.id == null) {
+            screen.start(true, requestPermission = false)
+        }
+        val next = StewardRuntime(applicationContext, options, awaitDisplay = {
+            if (options.autoStartWorkDisplay && screen.id == null) screen.awaitReady()
+        })
+        runtime = next
+        next.start()
+        configureWatch(options.treeUri)
+        return next
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             STOP -> { stopSelf(); return START_NOT_STICKY }
@@ -68,24 +94,17 @@ class StewardService : Service() {
                 if (runtime == null) { stopSelf(); return START_NOT_STICKY }
                 configureWatch(Settings(this).treeUri)
             }
-            else -> {
-                val options = runCatching { Settings(this).read().also { it.validate() } }.getOrNull()
-                if (options == null) {
-                    info.value = "设置无法读取，请重新保存"
-                    stopSelf()
+            RESUME_TASK, CANCEL_TASK -> {
+                val key = WakeKey.from(intent)
+                if (key == null) {
+                    if (runtime != null) return START_STICKY
+                    stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                if (options != runtime?.options) {
-                    watch?.close()
-                    watch = null
-                    runtime?.stop()
-                    info.value = "正在启动"
-                    val next = StewardRuntime(applicationContext, options)
-                    runtime = next
-                    next.start()
-                    configureWatch(options.treeUri)
-                }
+                val engine = runtime ?: startRuntime() ?: return START_NOT_STICKY
+                engine.onHumanAction(key.taskId, key.due, intent.action == RESUME_TASK)
             }
+            else -> if (startRuntime() == null) return START_NOT_STICKY
         }
         return START_STICKY
     }

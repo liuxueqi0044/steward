@@ -196,21 +196,21 @@ class ReliabilityV032Test {
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
             val engine = DecisionEngine(client(), opts, "http://127.0.0.1:${server.port}/chat/completions")
-            repeat(20) { i ->
+            repeat(12) { i ->
                 server.enqueue(toolResponse("r$i", "read_ui", buildJsonObject { put("package_name", pkg) }))
             }
-            server.enqueue(toolResponse("vis21", "see_screen", buildJsonObject { }))
-            server.enqueue(toolResponse("fin22", "finish", buildJsonObject { put("summary", "完成") }))
+            server.enqueue(toolResponse("vis13", "see_screen", buildJsonObject { }))
+            server.enqueue(toolResponse("fin14", "finish", buildJsonObject { put("summary", "完成") }))
             var n = 0
             val img = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
             runBlocking {
                 val res = engine.decide(listOf("调研"), null, pkg, "测试", 16, TaskTools { name, _ ->
                     if (name == "see_screen") Observation("工作屏", "vis-${++n}", image = ScreenImage(img, "auto"))
                     else Observation("[Page] p${++n}", "s$n")
-                }, TaskTrace(), "COMMAND")
+                }, TaskTrace(), "COMMAND", session = AgentSession(TaskRun("one", maxEpisodes = 1)))
                 assertEquals("finish", res.tool)
             }
-            // Inspect the final request right after step 21 (see_screen + budget reminder).
+            // Inspect the final request right after step 13 (see_screen + budget reminder).
             var lastReq = ""
             repeat(server.requestCount) { lastReq = server.takeRequest(1, TimeUnit.SECONDS)!!.body.readUtf8() }
             val messages = wire.parseToJsonElement(lastReq).jsonObject.getValue("messages").jsonArray

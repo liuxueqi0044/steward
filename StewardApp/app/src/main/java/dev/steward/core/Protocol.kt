@@ -22,6 +22,20 @@ private fun validId(value: String) = identifier.matches(value) && !reservedName.
 private fun validPackage(value: String) = value.length <= 255 && packageName.matches(value)
 
 @Serializable
+data class Schedule(
+    val kind: String? = null, val run_at_epoch_ms: Long? = null, val daily_hhmm: String? = null,
+    val enabled: Boolean = true, val schedule_id: String? = null
+) {
+    fun validate() {
+        require(kind == null && !enabled || kind == "ONCE" || kind == "DAILY") { "仅支持 ONCE 或 DAILY" }
+        require(schedule_id == null || validId(schedule_id)) { "无效的 schedule_id" }
+        require(run_at_epoch_ms == null || run_at_epoch_ms in 1..253402300799999L) { "时间戳超出范围" }
+        require(daily_hhmm == null || daily_hhmm.matches(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))) { "时间应为 HH:mm" }
+        if (enabled) require(if (kind == "ONCE") run_at_epoch_ms != null else daily_hhmm != null) { "未指定定时时间" }
+    }
+}
+
+@Serializable
 data class Command(
     val cmd_id: String,
     val target_app: String,
@@ -30,13 +44,26 @@ data class Command(
     val reply_text: String = "",
     val attachments: List<String> = emptyList(),
     val auto_execute: Boolean = false,
+    val max_episodes: Int = 3,
+    val allow_wait: Boolean = false,
+    val schedule: Schedule? = null,
+    val schedule_id: String? = null,
 ) {
+    val ruleId: String get() = schedule?.schedule_id ?: schedule_id ?: cmd_id
     fun validate() {
+        require(max_episodes in 1..5) { "max_episodes 应为 1 至 5" }
         require(validId(cmd_id)) { "无效的 cmd_id" }
         require(validPackage(target_app)) { "无效的 target_app" }
         require(conversation.isNotBlank() && conversation.none { it.isISOControl() }) { "会话名无效" }
         require(strategy in setOf("REMOTE_INPUT_OR_UI", "REMOTE_INPUT", "UI", "AGENT_TASK")) { "不支持的回复策略" }
-        require(reply_text.isNotBlank() || attachments.isNotEmpty()) { "回复内容和附件不能同时为空" }
+        require(schedule_id == null || (schedule != null && validId(schedule_id))) { "无效的定时标识" }
+        if (schedule != null) {
+            schedule.validate()
+            require(strategy == "AGENT_TASK") { "定时规则只支持 AGENT_TASK" }
+            require(schedule_id == null || schedule.schedule_id == null || schedule_id == schedule.schedule_id)
+            if (schedule.enabled) require(auto_execute && reply_text.isNotBlank()) { "定时任务需明确授权和指令" }
+        }
+        require(schedule?.enabled == false || reply_text.isNotBlank() || attachments.isNotEmpty()) { "回复内容和附件不能同时为空" }
         require(attachments.size <= 16) { "附件不能超过 16 个" }
         require(attachments.all {
             it.startsWith(OUTBOX_FILES) && isSafeFileName(it.removePrefix(OUTBOX_FILES))

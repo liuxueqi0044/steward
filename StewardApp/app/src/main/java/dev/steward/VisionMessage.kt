@@ -15,7 +15,13 @@ internal fun appendScreenMessage(
     pictures: List<Pair<String, ScreenImage>>,
     note: String? = null
 ) {
-    if (pictures.isEmpty()) return
+    if (pictures.isEmpty()) {
+        if (!note.isNullOrBlank()) transcript += buildJsonObject {
+            put("role", "user")
+            put("content", note)
+        }
+        return
+    }
     val fresh = pictures.takeLast(IMAGE_HISTORY)
     var room = IMAGE_HISTORY - fresh.size
     for (i in transcript.indices.reversed()) {
@@ -27,7 +33,12 @@ internal fun appendScreenMessage(
         if (count > room) {
             transcript[i] = buildJsonObject {
                 put("role", "user")
-                put("content", "[历史截图已省略]")
+                if (room == 0) put("content", "[历史截图已省略]")
+                else {
+                    // Every picture has an adjacent text label. Preserve the newest pair
+                    // from an older multi-picture turn, along with its optional reminder.
+                    put("content", JsonArray(blocks.drop(2 * (count - room))))
+                }
             }
             room = 0
         } else room -= count

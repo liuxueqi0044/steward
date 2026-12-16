@@ -6,6 +6,9 @@ import dev.steward.Park
 /** Protected screens and lost permissions stop execution. Known UI issues have distinct subtypes. */
 open class UiBlocked(message: String, cause: Throwable? = null) : Exception(message, cause)
 
+/** A person must complete the Android verification or payment page before the task can resume. */
+internal class UiVerification(message: String) : UiBlocked(message)
+
 /** The requested action was not applied. The caller may observe again and revise the plan. */
 internal class UiUnavailable(message: String) : UiBlocked(message)
 
@@ -161,7 +164,7 @@ internal object UiSemantics {
             }
             paymentAction(row.card?.button ?: row) || row.card?.texts?.any(::paymentAction) == true
         }
-        if (payment) throw UiBlocked("当前页面含支付确认操作，需要机主本人完成")
+        if (payment) throw UiVerification("当前页面含支付确认操作，需要机主本人完成")
         if (validationActivity.containsMatchIn(activity.substringAfterLast('.')) ||
             protectedTitle(title) && (dialog || !hasComposer) ||
             controls.any { row ->
@@ -170,7 +173,7 @@ internal object UiSemantics {
                     protectedTitle(row.label) && (row.button || header || dialog ||
                         !hasComposer && row.label.trim() !in setOf("密码", "验证码", "校验码", "指纹验证"))
             }
-        ) throw UiBlocked("验证或支付确认界面需要机主本人操作")
+        ) throw UiVerification("验证或支付确认界面需要机主本人操作")
     }
 
     /**

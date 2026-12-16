@@ -12,17 +12,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.*
 
 class StewardRuntime internal constructor(
     ctx: Context, val options: Options, modelEndpoint: String = DEEPSEEK_ENDPOINT,
-    private val uiFactory: (() -> TaskTools)? = null
+    private val uiFactory: (() -> TaskTools)? = null,
+    private val wake: WakeEffects = AndroidWake(ctx),
+    private val awaitDisplay: suspend () -> Unit = {},
+    private val activeDisplay: () -> Int = { StewardService.activeDisplayId() }
 ) {
-    private companion object {
+    companion object {
+        internal val uiLeases = UiLeases()
         // Stop and rebind in order across runtime instances when the owner saves new settings.
-        val listeners = Executors.newSingleThreadExecutor { Thread(it, "steward-listener").apply { isDaemon = true } }
+        private val listeners = Executors.newSingleThreadExecutor { Thread(it, "steward-listener").apply { isDaemon = true } }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t ->
         StewardService.info.value = "运行错误 · ${t.javaClass.simpleName}"
@@ -30,10 +33,21 @@ class StewardRuntime internal constructor(
     private val db = StewardDb.get(ctx).ledger()
     val handles = Handles(ctx)
     private val http = client()
-    private val brain = DecisionEngine(http, options, modelEndpoint)
+    private val brain = DecisionEngine(http, options, modelEndpoint, DailyBudget(ctx, options))
     private val lanes = NonBlockingLaneScheduler(scope)
-    private val routes = Routes(db, lanes, brain, options.limit)
-    private val merge = InterruptCoalescer(scope, SystemClock::elapsedRealtime) { submit(it) }
+    private val ready = CompletableDeferred<Unit>()
+    private val events = TaskEvents(StewardDb.get(ctx), wake)
+    private val merge = InterruptCoalescer(scope, SystemClock::elapsedRealtime) { rows ->
+        val resumed = events.reply(rows, options)
+        if (resumed == null) submit(rows)
+        else {
+            forgetMedia(resumed.consumed)
+            acceptWake(resumed.wake)
+            // Keep filtered or earlier notifications on the normal path, including credential handling.
+            val remainder = rows - resumed.consumed.toSet()
+            if (remainder.isNotEmpty()) submit(remainder)
+        }
+    }
     private data class Arrival(val row: Event, val uri: android.net.Uri?, val mime: String)
     private val queue = Channel<Arrival>(Channel.UNLIMITED)
     private val box = Mailbox(ctx, options, db, scope)
@@ -42,7 +56,6 @@ class StewardRuntime internal constructor(
     @Volatile private var server: PhoneServer? = null
     @Volatile private var recovered = false
     private val windows = ConcurrentHashMap<Int, String>()
-    private val uiLeases = ConcurrentHashMap<Int, Mutex>()
     private val observer = object : FileObserver(box.drop, CLOSE_WRITE or MOVED_TO) {
         override fun onEvent(event: Int, path: String?) {
             if (path == null || !isSafeFileName(path)) return
@@ -76,12 +89,32 @@ class StewardRuntime internal constructor(
             reloadSkills()
             runCatching { db.prune(System.currentTimeMillis() - 30L * 24 * 3600_000L) }
             runCatching { box.sweepOutgoing() }
+            awaitDisplay()
+            events.recover()
             // Never retry an operation whose external side effect might already have committed.
             db.interrupted().groupBy { it.batch }.forEach { (id, rows) ->
-                park(rows.map { it.signal() }, id, "INTERRUPTED", "进程中断，结果未知，禁止自动重发")
+                val run = db.runById(id)
+                val signals = rows.map { it.signal() }
+                when {
+                    run?.status == "DONE" -> {
+                        val ticket = if (run.kind == "COMMAND") handoff.prepare(signals, id, "REPORT",
+                            run.terminalResult, TaskTrace()) else null
+                        db.finish(rows.map { it.id }, if (ticket != null) "PENDING_SYNC" else "DONE",
+                            id, "已恢复完成结果 · ${run.terminalResult}", ticket)
+                        if (ticket != null) box.wake()
+                        forgetMedia(signals)
+                    }
+                    run?.status == "PARKED" && run.terminalResult in setOf("USER_CANCELLED","USER_TIMEOUT") ->
+                        park(signals, id, run.terminalResult, run.wakeEvent)
+                    run?.status == "PARKED" -> park(signals, id, "NEEDS_PC", run.terminalResult)
+                    run != null && run.kind == "COMMAND" && !run.pendingAction &&
+                        run.status in setOf("RUNNING", "RESUMING", "COMPACTING") -> submit(signals, run)
+                    else -> park(signals, id, "INTERRUPTED", "进程中断，结果未知，禁止自动重发")
+                }
             }
             db.pending().forEach { enqueue(it.signal()) }
             recovered = true
+            ready.complete(Unit)
             observer.startWatching()
             box.drop.listFiles()?.forEach { fileArrived(it) }
             if (options.phoneIp.isNotBlank()) listeners.execute { bind() }
@@ -140,6 +173,7 @@ class StewardRuntime internal constructor(
         UiControl.allowed = { false }
         UiControl.overwriteDraft = false
         UiControl.onWindow = { _, _, _, _ -> }
+        ready.cancel()
         queue.close()
         scope.cancel()
         observer.stopWatching()
@@ -155,13 +189,46 @@ class StewardRuntime internal constructor(
     private suspend fun reloadSkills() {
         skills = db.skills().map { wire.decodeFromString<Skill>(it.body) }
     }
-    private suspend fun receiveCommand(cmd: Command): Boolean {
+    internal fun onHumanAction(taskId: String, due: Long, resume: Boolean) {
+        scope.launch {
+            ready.await()
+            events.human(taskId, due, resume)?.let { acceptWake(it) }
+        }
+    }
+
+    internal suspend fun onDue(taskId: String, due: Long) {
+        ready.await()
+        events.due(taskId, due)?.let { acceptWake(it) }
+    }
+
+    internal suspend fun acceptWake(event: DispatchWake) {
+        when (event) {
+            is DispatchWake.Occurrence -> enqueue(event.event.signal())
+            is DispatchWake.Resume -> {
+                val rows = db.eventsForBatch(event.run.taskId).map { it.signal() }
+                if (rows.isNotEmpty()) submit(rows, event.run)
+            }
+            is DispatchWake.Parked -> {
+                val run = event.run
+                val rows = db.eventsForBatch(run.taskId).map { it.signal() }
+                if (rows.isNotEmpty()) park(rows, run.taskId, run.terminalResult, run.wakeEvent)
+            }
+        }
+    }
+
+    internal suspend fun receiveCommand(cmd: Command): Boolean {
         if (!scope.isActive) return false
+        ready.await()
+        cmd.validate()
+        if (!options.accepts(cmd.target_app)) return false
+        if (cmd.schedule != null) return events.register(cmd, options)
         val row = Event(dedup = "cmd:${cmd.cmd_id}", packageName = cmd.target_app,
             conversation = cmd.conversation, text = wire.encodeToString(cmd),
             timestamp = System.currentTimeMillis(), key = cmd.cmd_id, kind = "COMMAND")
         val id = db.insert(row)
-        if (id < 0) return db.duplicate(row.dedup)?.text == row.text
+        if (id < 0) return db.duplicate(row.dedup)?.let { prior ->
+            runCatching { wire.decodeFromString<Command>(prior.text) }.getOrNull() == cmd
+        } == true
         enqueue(row.copy(id = id).signal())
         return true
     }
@@ -169,16 +236,25 @@ class StewardRuntime internal constructor(
         if (signal.kind == "NOTIFICATION" || signal.kind == "DEMO") merge.offer(signal)
         else submit(listOf(signal))
     }
-    private fun submit(rows: List<Signal>) {
+    private fun submit(rows: List<Signal>, resumed: TaskRun? = null) {
         val first = rows.first()
-        val id = "t_" + UUID.randomUUID().toString().replace("-", "")
+        val id = resumed?.taskId ?: "t_" + UUID.randomUUID().toString().replace("-", "")
         val ids = rows.map { it.id }
         lanes.submit(first.laneKey) {
             val start = System.currentTimeMillis()
-            if (!db.claim(ids, id, "已合并 ${rows.size} 条")) return@submit
+            if (resumed == null && !db.claim(ids, id, "已合并 ${rows.size} 条")) return@submit
+            if (resumed?.status == "RESUMING" && db.beginResume(id, resumed.updatedAt) != 1) return@submit
             val trace = TaskTrace()
             try {
-                val result = withinAgentDeadline { process(rows, id, trace) }
+                val isCommand = first.kind == "COMMAND" &&
+                    wire.decodeFromString<Command>(first.text).strategy == "AGENT_TASK"
+                val deadline = if (isCommand) COMMAND_TIMEOUT_MS else AGENT_TASK_TIMEOUT_MS
+                val result = withTimeout(deadline - (resumed?.activeMs ?: 0L)) { process(rows, id, trace, resumed) }
+                if (result.state in setOf("WAITING_USER", "WAITING_REPLY")) {
+                    val waiting = checkNotNull(db.runById(id))
+                    if (waiting.status == result.state) wake.arm(waiting)
+                    return@submit
+                }
                 val timing = "等待 ${start - first.timestamp}ms · 执行 ${System.currentTimeMillis() - start}ms"
                 val log = (listOf("${result.note} · $timing") + trace.steps).joinToString("\n")
                 db.finish(ids, result.state, id, log, result.transfer)
@@ -222,7 +298,7 @@ class StewardRuntime internal constructor(
 
     private data class Outcome(val note: String, val transfer: Transfer? = null, val state: String = "DONE")
 
-    private suspend fun process(rows: List<Signal>, id: String, trace: TaskTrace): Outcome {
+    private suspend fun process(rows: List<Signal>, id: String, trace: TaskTrace, resumed: TaskRun?): Outcome {
         val rawLast = rows.last()
         if (rawLast.kind == "DEMO") return Outcome("演练合并 ${rows.size} 条 · 无外发")
         if (rawLast.kind != "FILE" && !options.accepts(rawLast.packageName)) throw Park("DISABLED", "应用未授权")
@@ -244,15 +320,30 @@ class StewardRuntime internal constructor(
             if (!cmd.auto_execute) throw Park("MANUAL", "电脑指令关闭了自动执行")
             if (cmd.strategy == "AGENT_TASK") {
                 if (!options.auto || !options.ui) throw Park("DISABLED", "请开启高自治模式以执行电脑委派任务")
-                val initial = StewardService.activeDisplayId()
+                val initial = activeDisplay()
                 if (options.workscreenOnly && initial <= 0) throw Park("DISPLAY_REQUIRED", "独立工作屏未开启（已启用仅工作屏模式）")
-                return uiLeases.getOrPut(initial) { Mutex() }.withLock {
-                    val display = StewardService.activeDisplayId()
-                    if (options.workscreenOnly && display <= 0) throw Park("DISPLAY_REQUIRED", "独立工作屏未开启（已启用仅工作屏模式）")
-                    val agent = AgentActions(uiFactory?.invoke() ?: ScreenTools(options, lanes), options.ui) { false }
+                val recoveredRun = resumed?.let { if (it.status == "RESUMING") it.copy(status = "RUNNING") else it }
+                val session = AgentSession(recoveredRun ?: TaskRun(taskId = id, source = e.packageName,
+                    conversation = e.conversation, kind = e.kind, cmdId = cmd.cmd_id, maxEpisodes = cmd.max_episodes,
+                    goal = Guard.scrub(cmd.reply_text, options), scheduleKind = cmd.schedule?.kind.orEmpty()), db, cmd.allow_wait)
+                session.checkpoint(session.run)
+                session.prepare(options, effectiveRows.first(), cmd.reply_text)
+                return uiLeases.task(initial) {
+                    val agent = AgentActions(screen(tools(session)), options.ui) { false }
+                    if (resumed?.wakeEvent == USER_VERIFIED) {
+                        val pkg = resumed.wakePkg
+                        if (!options.accepts(pkg)) throw Park("NOT_AUTHORIZED", "核验目标应用未获授权")
+                        val result = agent.perform("read_ui", buildJsonObject { put("package_name", pkg) })
+                        if (result.replan || "[Page]" !in result.text)
+                            throw Park("VERIFY_FAILED", "无法核对机主验证后的页面，未继续操作")
+                        session.verifiedPage = Guard.scrub(result.text, options)
+                        trace.steps += "机主验证后已强制重读授权应用页面"
+                        trace.screen = session.verifiedPage
+                    }
                     val decision = brain.decide(listOf(cmd.reply_text), null, e.packageName, e.conversation,
-                        display, agent, trace, "COMMAND", null)
+                        initial, agent, trace, "COMMAND", null, session)
                     when (decision.tool) {
+                        "WAITING_REPLY", "WAITING_USER" -> Outcome("任务已休眠", state = decision.tool)
                         "finish" -> {
                             val report = handoff.prepare(effectiveRows, id, "REPORT", decision.text, trace)
                             Outcome("任务完成，报告待上传电脑 · ${decision.text}", report, "PENDING_SYNC")
@@ -265,7 +356,7 @@ class StewardRuntime internal constructor(
                     }
                 }
             }
-            return Outcome(reply(e, cmd.reply_text, cmd.strategy, cmd.attachments))
+            return Outcome(reply(id, e, cmd.reply_text, cmd.strategy, cmd.attachments))
         }
         if (e.kind == "FILE") {
             trace.file = fileContext(box.drop, e)
@@ -296,17 +387,20 @@ class StewardRuntime internal constructor(
                 return Outcome("已加入电脑处理队列", transfer)
             }
             if (actions == listOf("reply") && e.kind == "NOTIFICATION") {
-                return Outcome(reply(e, steps.single().text!!))
+                return Outcome(reply(id, e, steps.single().text!!))
             }
             if (!options.auto || !options.ui || skill.trigger.package_name != e.packageName ||
                 steps.map { it.display_id }.distinct().size != 1 || steps.size > 24 ||
                 actions.any { it !in setOf("launch","click","type","tap","swipe","navigate") })
                 throw Park("DISABLED", "请检查界面授权、目标包与技能动作组合")
+            val routes = Routes(db, lanes, brain, options.limit).also {
+                it.writes = ActionLedger(db, options, id, e.packageName, e.conversation)
+            }
             val screen = routes.displayFor(steps)
             if (options.workscreenOnly && screen <= 0) throw Park("DISPLAY_REQUIRED", "独立工作屏未开启（已启用仅工作屏模式）")
             if (e.kind == "WINDOW" && e.key != screen.toString()) throw Park("DISABLED", "窗口与技能屏幕不一致")
             trace.steps += "技能 ${skill.skill_id} · 屏幕 #$screen · " + actions.joinToString(" → ")
-            val hash = routes.run(e.packageName, screen, steps, !skill.fallback_llm.isNullOrBlank())
+            val hash = uiLeases.exclusive(screen) { routes.run(e.packageName, screen, steps, !skill.fallback_llm.isNullOrBlank()) }
             return Outcome("技能 ${skill.skill_id} · 到达 $hash")
         }
         if (e.kind != "NOTIFICATION" && (!options.auto || !options.ui || e.kind !in setOf("FILE", "WINDOW")))
@@ -316,18 +410,26 @@ class StewardRuntime internal constructor(
         if (e.kind == "WINDOW" && e.key != display.toString()) return Outcome("窗口不在当前工作屏")
         if (options.workscreenOnly && display <= 0 && e.kind == "WINDOW")
             throw Park("DISPLAY_REQUIRED", "独立工作屏未开启（已启用仅工作屏模式）")
-        val agent = AgentActions(uiFactory?.invoke() ?: ScreenTools(options, lanes), options.ui) { replyText ->
-            if (e.kind != "NOTIFICATION" || !options.accepts(e.packageName))
-                throw Park("NOT_AUTHORIZED", "事件没有可回复的通知会话")
-            currentCoroutineContext().ensureActive()
-            if (!handles.send(e, replyText, null)) false
-            else {
-                db.recordReply(e, replyText, "通知直回已提交")
-                true
+        val session = AgentSession(TaskRun(taskId = id, source = e.packageName, conversation = e.conversation,
+            kind = e.kind, goal = Guard.scrub(text, options).take(4000)), db)
+        session.checkpoint(session.run)
+        session.prepare(options, effectiveRows.first(), text)
+        val decision = uiLeases.task(display) {
+            val agent = AgentActions(screen(tools(session)), options.ui) { replyText ->
+                if (e.kind != "NOTIFICATION" || !options.accepts(e.packageName))
+                    throw Park("NOT_AUTHORIZED", "事件没有可回复的通知会话")
+                currentCoroutineContext().ensureActive()
+                if (!handles.send(e, replyText, null)) false
+                else {
+                    session.actions?.recordReply(replyText, "reply_notification")
+                    session.refreshActions()
+                    db.recordReply(e, replyText, "通知直回已提交")
+                    true
+                }
             }
+            brain.decide(effectiveRows.map { it.text }, memory?.lastReply, e.packageName, e.conversation,
+                display, agent, trace, e.kind, trace.file, session)
         }
-        val decision = brain.decide(effectiveRows.map { it.text }, memory?.lastReply, e.packageName, e.conversation,
-            display, agent, trace, e.kind, trace.file)
         return when (decision.tool) {
             "finish" -> Outcome("任务完成 · ${decision.text}")
             "ignore" -> Outcome("模型忽略")
@@ -335,7 +437,15 @@ class StewardRuntime internal constructor(
         }
     }
 
-    private suspend fun reply(e: Signal, text: String, strategy: String = "REMOTE_INPUT_OR_UI",
+    private fun tools(session: AgentSession): TaskTools {
+        val screen = uiFactory?.invoke() ?: ScreenTools(options, lanes).also { it.session = session }
+        return TaskTools { name, args ->
+            args["package_name"]?.jsonPrimitive?.content?.let { session.currentPackage = it }
+            screen.perform(name, args)
+        }
+    }
+
+    private suspend fun reply(id: String, e: Signal, text: String, strategy: String = "REMOTE_INPUT_OR_UI",
                               files: List<String> = emptyList()): String {
         if (!options.auto || !options.accepts(e.packageName)) throw Park("DISABLED", "自动回复未授权")
         if (Guard.sensitive(text) || Guard.aboveLimit(text, options.limit)) throw Park("PARKED_VERIFY", "回复触发限制")
@@ -349,12 +459,16 @@ class StewardRuntime internal constructor(
                 throw Park("PARKED_VERIFY", "无可用通知直回句柄，未发送")
             val display = StewardService.activeDisplayId()
             if (options.workscreenOnly && display <= 0) throw Park("DISPLAY_REQUIRED", "独立工作屏未开启（已启用仅工作屏模式）")
-            lanes.withDisplay(display) {
-                if (StewardService.activeDisplayId() != display) throw Park("DISPLAY_CHANGED", "工作屏已切换")
-                UiControl.reply(e.packageName, e.conversation, text, display)
+            uiLeases.exclusive(display) {
+                lanes.withDisplay(display) {
+                    if (StewardService.activeDisplayId() != display) throw Park("DISPLAY_CHANGED", "工作屏已切换")
+                    UiControl.reply(e.packageName, e.conversation, text, display)
+                }
             }
             "界面回复已提交"
         }
+        ActionLedger(db, options, id, e.packageName, e.conversation)
+            .recordReply(text, if (channel.startsWith("通知")) "reply_notification" else "reply_ui")
         db.recordReply(e, text, channel)
         return channel
     }

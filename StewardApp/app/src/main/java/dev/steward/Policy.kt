@@ -12,12 +12,17 @@ data class Options(
     val overwriteDraft: Boolean = false,
     val treeUri: String = "",
     val reasoningEffort: String = DEFAULT_REASONING_EFFORT,
-    val workscreenOnly: Boolean = false
+    val workscreenOnly: Boolean = false,
+    val autoStartWorkDisplay: Boolean = false,
+    val dailyTokenBudget: Long? = null,
+    val dailyCallLimit: Int = DEFAULT_DAILY_CALL_LIMIT
 ) {
     fun accepts(pkg: String) = pkg in packages && pkg !in blocked && selectable(pkg)
     fun validate() {
         require(packages.all { it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")) }) { "请填写完整应用包名" }
         require(limit == null || limit.isFinite() && limit > 0) { "金额阈值须为正数" }
+        require(dailyTokenBudget == null || dailyTokenBudget > 0) { "每日 Token 上限须为正整数或留空" }
+        require(dailyCallLimit > 0) { "每日 API 调用上限须为正整数" }
         require(model.matches(Regex("[a-zA-Z0-9._-]{1,64}"))) { "模型名格式错误" }
         require(reasoningEffort in REASONING_EFFORTS) { "思考强度仅支持 max、high 或 low" }
         require(apiKey.all { it.code in 33..126 }) { "API Key 格式错误" }
@@ -30,6 +35,7 @@ data class Options(
 
     companion object {
         const val DEFAULT_MODEL = "deepseek-flash"
+        const val DEFAULT_DAILY_CALL_LIMIT = 300
         const val DEFAULT_REASONING_EFFORT = "max"
         val REASONING_EFFORTS = listOf(DEFAULT_REASONING_EFFORT, "high", "low")
         private val forbiddenPackages = setOf("dev.steward", "com.android.systemui", "com.android.settings",

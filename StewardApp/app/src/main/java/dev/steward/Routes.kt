@@ -3,12 +3,15 @@ package dev.steward
 import dev.steward.core.*
 import dev.steward.ui.*
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.withTimeout
 import android.os.SystemClock
 
 /** Replay only exact semantic clicks learned from a previous successful local skill. */
 class Routes(private val db: Ledger, private val lanes: NonBlockingLaneScheduler, private val brain: DecisionEngine,
              private val limit: Double? = null, private val active: () -> Int = { StewardService.activeDisplayId() }) {
+    internal var writes: ActionLedger? = null
     private fun state(p: UiPage) = Topology.fingerprint(p.packageName, p.activity, p.anchors)
     fun displayFor(steps: List<Step>): Int {
         val current = active()
@@ -20,6 +23,7 @@ class Routes(private val db: Ledger, private val lanes: NonBlockingLaneScheduler
         if (display != active()) throw Park("DISPLAY_CHANGED", "工作屏已切换")
         val page = UiControl.snapshot(pkg, display)
         if (Guard.aboveLimit(page.text, limit)) throw Park("LIMIT", "当前页面超出设定金额")
+        writes?.observed(page)
         return page
     }
     suspend fun run(pkg: String, display: Int, steps: List<Step>, fallback: Boolean): String {
@@ -111,9 +115,21 @@ class Routes(private val db: Ledger, private val lanes: NonBlockingLaneScheduler
         if (Guard.aboveLimit(step.text.orEmpty(), limit)) throw Park("LIMIT", "技能输入超过设定金额")
         if (Guard.sensitive(step.text.orEmpty())) throw Park("PARKED_VERIFY", "技能输入包含验证信息")
         when (step.action) {
-            "click" -> UiControl.click(page, UiControl.resolve(page, step.label!!, step.id))
-            "type" -> UiControl.type(page, UiControl.resolve(page, step.label!!, step.id), step.text!!)
-            "tap" -> UiControl.tap(page, step.x!!, step.y!!)
+            "click" -> {
+                val id = UiControl.resolve(page, step.label!!, step.id)
+                val entry = writes?.submission(page, "click_node", buildJsonObject { put("id", id) }, id)
+                UiControl.click(page, id)
+                if (entry != null) writes?.submitted(entry)
+            }
+            "type" -> {
+                UiControl.type(page, UiControl.resolve(page, step.label!!, step.id), step.text!!)
+                writes?.typed(page, step.text)
+            }
+            "tap" -> {
+                val entry = writes?.submission(page, "tap", buildJsonObject { put("x", step.x!!); put("y", step.y!!) })
+                UiControl.tap(page, step.x!!, step.y!!)
+                if (entry != null) writes?.submitted(entry)
+            }
             "swipe" -> UiControl.swipe(page, step.x!!, step.y!!, step.to_x!!, step.to_y!!)
             else -> throw UiBlocked("无法执行该界面动作")
         }

@@ -139,8 +139,8 @@ class IntegrationTest {
         val tools = body.getValue("tools").jsonArray.map {
             it.jsonObject.getValue("function").jsonObject.getValue("name").jsonPrimitive.content
         }
-        assertEquals(12, tools.size)
-        assertEquals(setOf("reply_notification", "launch_app", "read_ui", "see_screen", "click_node", "type_text",
+        assertEquals(14, tools.size)
+        assertEquals(setOf("reply_notification", "update_scratchpad", "remember_fact", "launch_app", "read_ui", "see_screen", "click_node", "type_text",
             "tap", "swipe", "press_back", "save_to_pc_inbox", "ignore", "finish"), tools.toSet())
         assertEquals("deepseek-flash", body.getValue("model").jsonPrimitive.content)
         assertEquals("enabled", body.getValue("thinking").jsonObject.str("type"))
@@ -151,6 +151,87 @@ class IntegrationTest {
         assertEquals(listOf("在吗", "改到十点了"), data.getValue("incoming").jsonArray.map { it.jsonPrimitive.content })
         assertEquals("确认", data.getValue("last_reply").jsonPrimitive.content)
         assertEquals(1, mock.requestCount)
+    }
+
+    @Test fun notificationReceivesChronologicalHistoryAndLocalFactToolDoesNotReachTheScreen() = withModel { mock, url ->
+        val session = AgentSession(TaskRun("history"))
+        session.recentConversation = buildJsonArray {
+            addJsonObject { put("role", "user"); put("content", "十点可以吗") }
+            addJsonObject { put("role", "assistant"); put("content", "可以") }
+        }
+        session.facts = buildJsonArray { add("咖啡偏好为无糖") }
+        session.recentActions = buildJsonArray { add("已回复会议安排") }
+        mock.enqueue(MockResponse().setBody(completion(function("remember_fact",
+            """{"scope":"global","entity":"私有实体","fact_key":"私有键","content":"私有内容"}""", "memo"))))
+        mock.enqueue(MockResponse().setBody(completion(function("finish", """{"summary":"已核对"}"""))))
+        val engine = DecisionEngine(http, options.copy(ui = false), url)
+        val trace = TaskTrace()
+        val decision = runBlocking {
+            engine.decide(listOf("是几点"), "旧回显", command.target_app, command.conversation, 0,
+                TaskTools { _, _ -> error("Local memory must not acquire UI") }, trace, session = session)
+        }
+        assertEquals("finish", decision.tool)
+        assertEquals(2, session.run.totalSteps)
+        assertFalse(trace.steps.toString().contains("私有"))
+        assertFalse(session.run.episodeTraceJson.contains("私有"))
+        repeat(2) { i ->
+            val body = wire.parseToJsonElement(mock.takeRequest().body.readUtf8()).jsonObject
+            val tools = body.getValue("tools").jsonArray.map { it.jsonObject["function"]!!.jsonObject.str("name") }
+            assertTrue("remember_fact" in tools)
+            assertFalse("record_submission" in tools)
+            val messages = body.getValue("messages").jsonArray
+            val input = wire.parseToJsonElement(messages[1].jsonObject.str("content")).jsonObject
+            assertEquals(session.recentConversation, input["recent_conversation"])
+            assertEquals(session.facts, input["memory_facts"])
+            assertEquals(session.recentActions, input["recent_actions"])
+            assertFalse("last_reply" in input)
+            if (i == 1) {
+                assertEquals("memo", messages.last().jsonObject.str("tool_call_id"))
+                assertTrue(messages.last().jsonObject.str("content").contains("无可用记忆库"))
+            }
+        }
+    }
+
+    @Test fun submissionToolIsCommandOnlyAndLedgerContextFollowsTheLatestCheckpoint() = withModel { mock, url ->
+        val session = AgentSession(TaskRun("ledger", maxEpisodes = 2, totalSteps = 14, episodeSteps = 14))
+        session.recentActions = buildJsonArray { add("此前提交") }
+        session.facts = buildJsonArray { add("阅读偏好") }
+        session.recentConversation = buildJsonArray { add("不应进入指令") }
+        mock.enqueue(MockResponse().setBody(completion(function("record_submission",
+            """{"action":"comment","target":"私有标题","content":"私有正文"}""", "entry"))))
+        mock.enqueue(MockResponse().setBody(completion(function("read_ui",
+            """{"package_name":"${command.target_app}"}""", "read"))))
+        mock.enqueue(MockResponse().setBody("""{"choices":[{"message":{"role":"assistant","content":"已核实"}}]}"""))
+        mock.enqueue(MockResponse().setBody(completion(function("finish", """{"summary":"完成"}"""))))
+        val trace = TaskTrace()
+        val actions = mutableListOf<String>()
+        val engine = DecisionEngine(http, options, url)
+        runBlocking {
+            engine.decide(listOf("核对结果"), null, command.target_app, command.conversation, 7, TaskTools { name, _ ->
+                actions += name
+                session.recentActions = buildJsonArray { add("已核实的新记录") }
+                Observation("[Page] ${command.target_app} / Detail", "page")
+            }, trace, "COMMAND", session = session)
+        }
+        assertEquals(listOf("read_ui"), actions)
+        assertFalse(trace.steps.toString().contains("私有"))
+        repeat(4) { i ->
+            val body = wire.parseToJsonElement(mock.takeRequest().body.readUtf8()).jsonObject
+            val messages = body.getValue("messages").jsonArray
+            val user = wire.parseToJsonElement(messages[1].jsonObject.str("content")).jsonObject
+            val task = if (i == 2) user.getValue("task").jsonObject else user
+            if (i != 2) {
+                val tools = body["tools"]!!.jsonArray.map { it.jsonObject["function"]!!.jsonObject.str("name") }
+                assertTrue("record_submission" in tools)
+                assertFalse("reply_notification" in tools)
+            }
+            if (i == 1) assertTrue(messages.last().jsonObject.str("content").contains("无可用账本"))
+            assertFalse("recent_conversation" in task)
+            assertEquals(session.facts, task["memory_facts"])
+            val expected = if (i < 2) "此前提交" else "已核实的新记录"
+            assertEquals(expected, task.getValue("recent_actions").jsonArray.single().jsonPrimitive.content)
+            if (i >= 2) assertFalse(body.toString().contains("私有"))
+        }
     }
 
     @Test fun navigationCannotInventButtonsOrSwitchToAnotherTool() = withModel { mock, url ->

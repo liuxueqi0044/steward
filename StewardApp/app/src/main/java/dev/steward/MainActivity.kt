@@ -24,6 +24,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+internal fun eventStateLabel(state: String): String = when (state) {
+    "DONE" -> "完成"
+    "PENDING_SYNC" -> "待传电脑"
+    "PARKED" -> "挂起"
+    "QUEUED" -> "等待"
+    "RUNNING" -> "执行中"
+    "WAITING_REPLY" -> "等回复"
+    "WAITING_USER" -> "等验证"
+    "SCHEDULED" -> "已定时"
+    "CANCELLED" -> "已取消"
+    else -> "失败"
+}
+
 class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val green = Color.rgb(5, 92, 75)
@@ -177,10 +190,16 @@ class MainActivity : Activity() {
         }
         network.addView(effort, LinearLayout.LayoutParams(-1, -2))
         network.label("默认 max。深度思考可能增加等待时间和 API 费用，点「保存并启动」生效。", 13)
+        val calls = network.field("每日 API 调用上限（次）", cfg.dailyCallLimit.toString())
+            .apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        val tokens = network.field("每日 Token 上限", cfg.dailyTokenBudget?.toString().orEmpty(), "留空不限，例如 2000000")
+            .apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        network.label("按手机本地日期计数，失败的请求也计入调用次数。达到任一上限后，新请求会挂起并转交电脑。已发出的请求仍可能增加 Token 用量。", 13)
         network.label("支持同一私有局域网或 Tailscale。局域网 HTTP 为明文，仅用于可信网络。", 13)
         val local = network.field("手机 IPv4", cfg.phoneIp, "例 192.168.1.6   ·   端口 8787")
         val pc = network.field("电脑 IPv4", cfg.pcIp, "例 192.168.1.10   ·   端口 8788")
         val token = network.field("配对令牌", cfg.token, "与 PcBridge 一致，至少 32 位", true)
+        lateinit var autoStartDisplay: Switch
         fun saveAndStart() {
             val amount = limit.value().takeIf { it.isNotEmpty() }?.let {
                 it.toDoubleOrNull() ?: throw IllegalArgumentException("请输入正确金额")
@@ -189,7 +208,11 @@ class MainActivity : Activity() {
                 key.value(), model.value(), local.value(), pc.value(), token.value(), amount,
                 overwriteDraft = overwrite.isChecked, treeUri = settings.treeUri,
                 reasoningEffort = effort.selectedItem as String,
-                workscreenOnly = workOnly.isChecked))
+                workscreenOnly = workOnly.isChecked, autoStartWorkDisplay = autoStartDisplay.isChecked,
+                dailyCallLimit = calls.value().toIntOrNull() ?: throw IllegalArgumentException("每日 API 调用上限须为正整数"),
+                dailyTokenBudget = tokens.value().takeIf { it.isNotEmpty() }?.let {
+                    it.toLongOrNull() ?: throw IllegalArgumentException("每日 Token 上限须为正整数或留空")
+                }))
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -252,6 +275,8 @@ class MainActivity : Activity() {
         val screen = card()
         screen.label("独立工作屏", 19, ink, true)
         screen.label("前台服务托管工作屏，退出控制台后保持运行。停止服务或点「释放」关闭。未建屏时使用主屏。Shizuku 模式仅向当前工作屏发送启动、点击和滑动。")
+        autoStartDisplay = screen.toggle("启动服务时自动建立 Shizuku 工作屏", cfg.autoStartWorkDisplay)
+        screen.label("点「保存并启动」生效。仅在 Shizuku 已以 ADB 模式启动并授权时自动建屏。首次授权请点「Shizuku 建屏」。", 13)
         val msg = screen.label("")
         scope.launch {
             StewardService.displayInfo.collect {
@@ -272,7 +297,9 @@ class MainActivity : Activity() {
                 val id = checkNotNull(workDisplay.id) { "请先创建工作屏" }
                 val pkg = target.value()
                 scope.launch {
-                    runCatching { UiControl.launch(pkg, null, id) }.onFailure { msg.text = it.message }
+                    runCatching {
+                        StewardRuntime.uiLeases.exclusive(id) { UiControl.launch(pkg, null, id) }
+                    }.onFailure { msg.text = it.message }
                 }
             }
             action("查看画面") {
@@ -298,7 +325,7 @@ class MainActivity : Activity() {
             val pkg = target.value()
             scope.launch {
                 try {
-                    val page = UiControl.snapshot(pkg, id)
+                    val page = StewardRuntime.uiLeases.exclusive(id) { UiControl.snapshot(pkg, id) }
                     val hash = Topology.fingerprint(pkg, page.activity, page.anchors)
                     msg.text = getString(R.string.page_summary, id, hash, page.text)
                     msg.setTextIsSelectable(true)
@@ -325,10 +352,7 @@ class MainActivity : Activity() {
                 }
                 if (events.isNotEmpty()) history.text = events.distinctBy { it.batch.ifBlank { "row${it.id}" } }
                     .joinToString("\n\n") {
-                        val status = when(it.state) {
-                            "DONE" -> "完成"; "PENDING_SYNC" -> "待传电脑"; "PARKED" -> "挂起"; "QUEUED" -> "等待"
-                            "RUNNING" -> "执行中"; else -> "失败"
-                        }
+                        val status = eventStateLabel(it.state)
                         "${clock.format(Date(it.timestamp))}   $status   ·   ${it.conversation.take(32)}\n${it.note}"
                     }
             }
